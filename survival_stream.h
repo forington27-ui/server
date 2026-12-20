@@ -11,6 +11,7 @@ typedef struct {
     enum WorkState state;
     bool stale;
     int x, z;
+    uint32_t owner;
     uint64_t order;
     size_t lighting_offset;
     Packet packet;
@@ -105,12 +106,15 @@ static void stop_chunk_worker(void)
 }
 
 /* Only the game thread evicts ready slots. It consumes the packet before the next request. */
-static const ChunkWork *request_chunk(int x, int z)
+static const ChunkWork *request_chunk(const Client *c, int x, int z)
 {
     pthread_mutex_lock(&chunk_mutex);
     ChunkWork *replace = NULL;
+    unsigned owned = 0;
     for (size_t i = 0; i < ARRAY_COUNT(chunk_work); ++i) {
         ChunkWork *work = &chunk_work[i];
+        if (work->owner == c->id && (work->state == WORK_QUEUED || work->state == WORK_RUNNING))
+            ++owned;
         if (work->state != WORK_FREE && !work->stale && work->x == x && work->z == z) {
             bool ready = work->state == WORK_READY;
             if (ready) work->order = ++chunk_order_serial;
@@ -122,9 +126,11 @@ static const ChunkWork *request_chunk(int x, int z)
                 (replace->state == WORK_READY && work->order < replace->order))))
             replace = work;
     }
-    if (replace && chunk_in_flight < CHUNK_QUEUE_LIMIT) {
+    unsigned allowance = live_players > 1 ? CHUNK_QUEUE_LIMIT / live_players : CHUNK_PREFETCH_PER_PLAYER;
+    if (replace && owned < allowance && chunk_in_flight < CHUNK_QUEUE_LIMIT) {
         replace->x = x;
         replace->z = z;
+        replace->owner = c->id;
         replace->order = ++chunk_order_serial;
         replace->stale = false;
         replace->state = WORK_QUEUED;

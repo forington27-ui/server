@@ -97,8 +97,8 @@ static TerrainChunk *terrain_chunk(int cx, int cz)
 
 static uint8_t light_material(unsigned block)
 {
-    if (block == AIR) return LIGHT_AIR;
-    if (block == S_LEAVES || block == S_WATER) return LIGHT_FILTER;
+    if (block == AIR || block == S_SHORT_GRASS || (block >= S_WHEAT && block <= S_WHEAT + 7)) return LIGHT_AIR;
+    if (block == S_LEAVES || block == S_WATER || block == S_ICE) return LIGHT_FILTER;
     if (block == S_TORCH) return LIGHT_TORCH;
     return LIGHT_SOLID;
 }

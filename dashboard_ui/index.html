@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Панель Minecraft</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><span class="mark" aria-hidden="true"></span><div><strong>Minecraft</strong><small id="version">Панель сервера</small></div></div>
+    <nav aria-label="Разделы">
+      <a href="#overview">Обзор</a>
+      <a href="#players">Игроки</a>
+      <a href="#admin">Управление</a>
+    </nav>
+    <span id="connection" class="connection" role="status">Подключение</span>
+  </header>
+  <main>
+    <section id="overview" aria-labelledby="overview-heading">
+      <div class="section-head"><div><h1 id="overview-heading">Обзор сервера</h1><p id="uptime">Время работы —</p></div><span class="mode" id="mode">—</span></div>
+      <div class="metrics">
+        <article><span>TPS</span><strong id="tps">—</strong><small>Цель · 20 TPS</small></article>
+        <article><span>Оперативная память</span><strong id="ram">—</strong><small id="memory-detail">Пик —</small></article>
+        <article><span>CPU</span><strong id="cpu">—</strong><small>100% · одно ядро</small></article>
+        <article><span>Игроки онлайн</span><strong id="online">—</strong><small id="distance">Дальность —</small></article>
+      </div>
+      <div class="overview-grid">
+        <article class="panel graph">
+          <div class="panel-heading"><h2>Производительность</h2><div class="legend"><span>TPS</span><span>Тик, мс</span></div></div>
+          <canvas id="chart" width="840" height="204" aria-label="График TPS и среднего времени тика" role="img"></canvas>
+          <p class="muted graph-note" id="graph-period">История с момента открытия панели</p>
+        </article>
+        <article class="panel details">
+          <div class="panel-heading"><h2>Состояние</h2></div>
+          <dl>
+            <div><dt>Тик, среднее</dt><dd id="tick-avg">—</dd></div>
+            <div><dt>Тик, максимум</dt><dd id="tick-max">—</dd></div>
+            <div><dt>Входящий трафик</dt><dd id="network-in">—</dd></div>
+            <div><dt>Исходящий трафик</dt><dd id="network-out">—</dd></div>
+            <div><dt>Античит</dt><dd id="anti">—</dd></div>
+          </dl>
+        </article>
+      </div>
+    </section>
+    <section id="players" class="panel" aria-labelledby="player-heading">
+      <div class="panel-heading"><h2 id="player-heading">Игроки</h2><span id="player-count" class="muted">—</span></div>
+      <div class="table-scroll">
+        <table>
+          <thead><tr id="player-columns"></tr></thead>
+          <tbody id="player-list"></tbody>
+        </table>
+      </div>
+    </section>
+    <section id="admin" aria-labelledby="admin-heading">
+      <div class="section-head"><div><h2 id="admin-heading">Управление</h2><p id="admin-state">Вход для просмотра чата и доступа к консоли</p></div><button id="sign-out" type="button" hidden>Выйти</button></div>
+      <form id="sign-in" class="panel sign-in">
+        <label for="token">Токен администратора</label>
+        <div class="form-row"><input id="token" type="password" required autocomplete="off" spellcheck="false"><button type="submit" class="primary">Войти</button></div>
+        <output id="login-result" role="status"></output>
+      </form>
+      <div id="admin-content" class="admin-grid" hidden>
+        <article class="panel console-panel">
+          <div class="panel-heading"><h3>Консоль сервера</h3><button id="help" type="button">Команды</button></div>
+          <ol class="feed console" id="console-log" aria-label="Журнал сервера" tabindex="0"></ol>
+          <form id="command-form" class="form-row console-form">
+            <input id="command" aria-label="Команда сервера" placeholder="help" spellcheck="false" maxlength="380" autocomplete="off">
+            <button type="submit" class="primary">Выполнить</button>
+          </form>
+          <output id="command-result" role="status"></output>
+        </article>
+        <article class="panel chat-panel">
+          <div class="panel-heading"><h3>Игровой чат</h3></div>
+          <ol class="feed" id="chat-log" aria-label="Сообщения из Minecraft" tabindex="0"></ol>
+          <form id="chat-form" class="form-row console-form">
+            <input id="chat-message" aria-label="Сообщение в игру" placeholder="Сообщение игрокам" maxlength="180" required autocomplete="off">
+            <button type="submit" class="primary">Отправить</button>
+          </form>
+        </article>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

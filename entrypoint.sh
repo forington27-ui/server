@@ -11,4 +11,5 @@ case $world_file in
 esac
 
 mkdir -p "$data_dir"
-exec pvp-server --survival --view-distance "$view_distance" 0.0.0.0 "$port" "$data_dir/$world_file"
+export MC_WEB_BIND=${MC_WEB_BIND:-0.0.0.0}
+exec python3 /app/dashboard.py pvp-server --survival --view-distance "$view_distance" 0.0.0.0 "$port" "$data_dir/$world_file"

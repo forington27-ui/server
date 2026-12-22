@@ -117,12 +117,13 @@ typedef struct {
     enum State state;
     bool closed, drain, grounded, falling, sprinting, moved, status_sent;
     bool using_shield, sneaking, armored, eating, totem;
-    bool ping_sampled;
+    bool ping_sampled, web_operator;
     uint8_t input[INPUT_LIMIT], *output, uuid[16];
     size_t input_len, output_start, output_end, output_capacity;
     char name[17];
     uint32_t id, pending_teleport, teleport_id, inventory_revision;
     uint64_t deadline, next_ping, pending_ping, last_hit, hurt_until, protected_until, move_at, next_chat;
+    uint64_t joined_at;
     uint64_t charge_at, velocity_at, knockback_until, shield_raised_at, shield_disabled_until;
     uint64_t eat_until, regen_until, next_regen, absorption_until, fire_resist_until;
     Velocity velocity;
@@ -196,6 +197,8 @@ static Packet chunks[(VIEW_DISTANCE * 2 + 1) * (VIEW_DISTANCE * 2 + 1)];
 static uint32_t damage_player_attack;
 static unsigned live_players;
 static bool anticheat_enabled;
+static int dashboard_read_fd = -1, dashboard_write_fd = -1;
+static bool dashboard_managed;
 static int survival_view_distance = VIEW_DISTANCE;
 static uint32_t next_entity_id;
 static volatile sig_atomic_t shutdown_requested;
@@ -204,7 +207,8 @@ static struct {
     uint64_t tick_ns, max_tick_ns, received_bytes, sent_bytes;
     unsigned long peak_rss_kib;
     unsigned ticks;
-    double tps;
+    double tps, cpu_percent, average_ms, maximum_ms, inbound_kib, outbound_kib;
+    unsigned long rss_kib;
     bool cpu_valid, sampled;
 } performance;
 
@@ -548,8 +552,10 @@ static void report_performance(uint64_t now)
     bool have_usage = getrusage(RUSAGE_SELF, &usage) == 0;
     if (have_usage) {
         uint64_t cpu_us = process_cpu_us(&usage);
-        if (performance.cpu_valid)
-            snprintf(cpu, sizeof(cpu), "%.1f%%", (cpu_us - performance.cpu_us) / (10.0 * elapsed));
+        if (performance.cpu_valid) {
+            performance.cpu_percent = (cpu_us - performance.cpu_us) / (10.0 * elapsed);
+            snprintf(cpu, sizeof(cpu), "%.1f%%", performance.cpu_percent);
+        }
         performance.cpu_us = cpu_us;
         if (usage.ru_maxrss > 0 && (unsigned long)usage.ru_maxrss > performance.peak_rss_kib)
             performance.peak_rss_kib = (unsigned long)usage.ru_maxrss;
@@ -557,6 +563,7 @@ static void report_performance(uint64_t now)
     performance.cpu_valid = have_usage;
     unsigned long rss;
     if (read_rss_kib(&rss)) {
+        performance.rss_kib = rss;
         snprintf(memory, sizeof(memory), "%.1f MiB", rss / 1024.0);
         if (rss > performance.peak_rss_kib) performance.peak_rss_kib = rss;
     }
@@ -565,6 +572,10 @@ static void report_performance(uint64_t now)
 
     double average_ms = performance.ticks ? performance.tick_ns / (1e6 * performance.ticks) : 0;
     double kib_rate = 1000.0 / (1024 * (double)elapsed);
+    performance.average_ms = average_ms;
+    performance.maximum_ms = performance.max_tick_ns / 1e6;
+    performance.inbound_kib = performance.received_bytes * kib_rate;
+    performance.outbound_kib = performance.sent_bytes * kib_rate;
     uint64_t uptime = (now - performance.started_at) / 1000;
     printf("[stats] TPS %.2f/%u | tick %.2f ms avg, %.2f ms max | CPU %s | RAM %s (peak %s)"
            " | players %u/%u | net in %.1f / out %.1f KiB/s | uptime %" PRIu64 ":%02u:%02u\n",
@@ -1627,18 +1638,20 @@ static void send_commands(Client *c)
     static const char *const pvp_commands[] = {"score", "copy", "armor", "lvl", "anticheat"};
     static const char *const survival_commands[] = {"spawn", "home", "sethome", "anticheat"};
     const char *const *commands = survival_mode ? survival_commands : pvp_commands;
-    unsigned root_children = survival_mode ? ARRAY_COUNT(survival_commands) : ARRAY_COUNT(pvp_commands);
+    unsigned base_children = survival_mode ? ARRAY_COUNT(survival_commands) : ARRAY_COUNT(pvp_commands);
+    unsigned root_children = base_children + (c->web_operator ? 1 : 0);
     unsigned level_children = survival_mode ? 0 : ARRAY_COUNT(bot_difficulties) * 2;
     unsigned first_level = 1 + root_children;
     unsigned first_toggle = first_level + level_children;
     Packet p = {.data = {CB_COMMANDS}, .len = 1};
-    var(&p, first_toggle + 2);
+    var(&p, first_toggle + 2 + (c->web_operator ? 1 : 0));
     command_node(&p, NULL, 1, root_children);
-    for (unsigned i = 0; i < root_children; ++i) {
+    for (unsigned i = 0; i < base_children; ++i) {
         const char *name = commands[i];
         if (!strcmp(name, "anticheat")) command_node(&p, name, first_toggle, 2);
         else command_node(&p, name, first_level, !strcmp(name, "lvl") ? level_children : 0);
     }
+    if (c->web_operator) command_node(&p, "admin", first_toggle + 2, 1);
     for (unsigned i = 0; i < level_children / 2; ++i) {
         char number[] = {(char)('1' + i), '\0'};
         command_node(&p, bot_difficulties[i].name, 0, 0);
@@ -1646,8 +1659,30 @@ static void send_commands(Client *c)
     }
     command_node(&p, "on", 0, 0);
     command_node(&p, "off", 0, 0);
+    if (c->web_operator) {
+        u8(&p, 6); /* Executable argument. */
+        var(&p, 0);
+        string(&p, "command");
+        var(&p, 5); /* brigadier:string */
+        var(&p, 2); /* Greedy string. */
+    }
     var(&p, 0);
     send_packet(c, &p);
+}
+
+static void set_anticheat(bool enabled)
+{
+    if (anticheat_enabled == enabled) return;
+    anticheat_enabled = enabled;
+    for (size_t i = 0; i < MAX_CLIENTS; ++i) {
+        Client *player = &clients[i];
+        if (!playing(player)) continue;
+        player->anticheat.violations = 0;
+        player->anticheat.aim_target = 0;
+        player->anticheat.air_samples = 0;
+        player->anticheat.aim = (AimEvidence){0};
+        player->anticheat.attacks = (RateLimit){0};
+    }
 }
 
 static void anticheat_command(Client *c, const char *choice)
@@ -1658,8 +1693,8 @@ static void anticheat_command(Client *c, const char *choice)
         return;
     }
     const char *admin = getenv("MC_ADMIN");
-    if (admin && *admin && strcasecmp(admin, c->name)) {
-        message(c, "Only the configured admin can change anti-cheat.", false);
+    if (dashboard_managed ? !c->web_operator : admin && *admin && strcasecmp(admin, c->name)) {
+        message(c, "Only an admin can change anti-cheat.", false);
         return;
     }
     if (strcmp(choice, "on") && strcmp(choice, "off")) {
@@ -1667,18 +1702,7 @@ static void anticheat_command(Client *c, const char *choice)
         return;
     }
     bool enabled = !strcmp(choice, "on");
-    if (anticheat_enabled != enabled) {
-        anticheat_enabled = enabled;
-        for (size_t i = 0; i < MAX_CLIENTS; ++i) {
-            Client *player = &clients[i];
-            if (!playing(player)) continue;
-            player->anticheat.violations = 0;
-            player->anticheat.aim_target = 0;
-            player->anticheat.air_samples = 0;
-            player->anticheat.aim = (AimEvidence){0};
-            player->anticheat.attacks = (RateLimit){0};
-        }
-    }
+    set_anticheat(enabled);
     message(c, enabled ? "Anti-cheat enabled." : "Anti-cheat disabled.", false);
     printf("[anticheat] %s set anti-cheat %s\n", c->name, enabled ? "on" : "off");
 }
@@ -1712,6 +1736,7 @@ static void join_world(Client *c, uint64_t now)
     }
     c->state = PLAY;
     ++live_players;
+    c->joined_at = now;
     c->next_ping = now + 1000;
     place_at_spawn(c, now);
     if (survival_mode) {
@@ -2786,6 +2811,8 @@ static bool normalize_chat(char *text)
     return true;
 }
 
+#include "dashboard_control.h"
+
 static void handle_play(Client *c, uint32_t id, Reader *r, uint64_t now)
 {
     switch (id) {
@@ -2804,6 +2831,7 @@ static void handle_play(Client *c, uint32_t id, Reader *r, uint64_t now)
         char line[800];
         snprintf(line, sizeof(line), "<%s> %s", c->name, text);
         c->next_chat = now + 750;
+        record_dashboard_chat(c->name, text);
         message(NULL, line, false);
         break;
     }
@@ -2917,8 +2945,12 @@ static void handle_play(Client *c, uint32_t id, Reader *r, uint64_t now)
         break;
     }
     case SB_COMMAND: {
-        char command[32], text[80];
+        char command[400], text[80];
         if (!read_string(r, command, sizeof(command)) || !done(r)) break;
+        if (!strncmp(command, "admin ", 6)) {
+            message(c, dashboard_command(c, command + 6, now), false);
+            break;
+        }
         if (!strcmp(command, "anticheat")) {
             anticheat_command(c, "");
             break;
@@ -3325,7 +3357,9 @@ static int run_server(int listener)
     uint64_t next_tick = milliseconds();
     start_performance(next_tick);
     while (!shutdown_requested) {
-        struct pollfd fds[MAX_CLIENTS + 1] = {{.fd = listener, .events = POLLIN}};
+        struct pollfd fds[MAX_CLIENTS + 3] = {{.fd = listener, .events = POLLIN}};
+        fds[MAX_CLIENTS + 1] = (struct pollfd){.fd = dashboard_reply ? -1 : dashboard_read_fd, .events = POLLIN};
+        fds[MAX_CLIENTS + 2] = (struct pollfd){.fd = dashboard_reply ? dashboard_write_fd : -1, .events = POLLOUT};
         for (size_t i = 0; i < MAX_CLIENTS; ++i) {
             Client *c = &clients[i];
             fds[i + 1].fd = c->fd;
@@ -3363,6 +3397,12 @@ static int run_server(int listener)
         }
         if (fds[0].revents & POLLIN) accept_client(listener, now);
         report_performance(milliseconds());
+        short control_read = fds[MAX_CLIENTS + 1].revents;
+        short control_write = fds[MAX_CLIENTS + 2].revents;
+        if (control_read & POLLIN) read_dashboard_control(now);
+        if (control_write & POLLOUT) write_dashboard_control();
+        if ((control_read | control_write) & (POLLHUP | POLLERR | POLLNVAL))
+            close_dashboard_control();
     }
     for (size_t i = 0; i < MAX_CLIENTS; ++i)
         if (clients[i].fd >= 0) close_client(&clients[i], milliseconds());
@@ -3435,10 +3475,25 @@ int main(int argc, char **argv)
         sigaction(SIGTERM, &handler, NULL);
     }
 
+    const char *dashboard_in = getenv("MC_CONTROL_IN"), *dashboard_out = getenv("MC_CONTROL_OUT");
+    if (dashboard_in && dashboard_out) {
+        char *read_end, *write_end;
+        long input = strtol(dashboard_in, &read_end, 10);
+        long output = strtol(dashboard_out, &write_end, 10);
+        if (!*read_end && !*write_end && input >= 3 && input <= INT32_MAX &&
+            output >= 3 && output <= INT32_MAX && input != output &&
+            nonblocking((int)input) && nonblocking((int)output)) {
+            dashboard_read_fd = (int)input;
+            dashboard_write_fd = (int)output;
+            dashboard_managed = true;
+            signal(SIGPIPE, SIG_IGN);
+        }
+    }
     setvbuf(stdout, NULL, _IOLBF, 0);
     printf("Minecraft Java %s %s | %s:%ld\n", VERSION, survival_mode ? "Survival" : "PvP", address, port);
     if (survival_mode) printf("View distance: %d chunks\n", survival_view_distance);
     int result = run_server(listener);
+    close_dashboard_control();
     if (world_journal) fclose(world_journal);
     close(listener);
     return result;

@@ -59,10 +59,10 @@ enum {
     CB_SET_SLOT = 0x14, CB_COOLDOWN = 0x16, CB_DAMAGE = 0x19,
     CB_DISCONNECT = 0x20, CB_ENTITY_STATUS = 0x22, CB_ENTITY_POSITION = 0x23, CB_UNLOAD_CHUNK = 0x25,
     CB_GAME_EVENT = 0x26, CB_HURT = 0x29, CB_KEEPALIVE = 0x2b,
-    CB_CHUNK = 0x2c, CB_PARTICLE = 0x2e, CB_UPDATE_LIGHT = 0x2f, CB_JOIN = 0x30, CB_MOVE_LOOK = 0x34,
+    CB_CHUNK = 0x2c, CB_PARTICLE = 0x2e, CB_UPDATE_LIGHT = 0x2f, CB_JOIN = 0x30, CB_TRADES = 0x32, CB_MOVE_LOOK = 0x34,
     CB_OPEN_SCREEN = 0x39, CB_ABILITIES = 0x3e,
     CB_TAB_REMOVE = 0x43, CB_TAB_UPDATE = 0x44, CB_TELEPORT = 0x46,
-    CB_REMOVE = 0x4b, CB_CLEAR_EFFECT = 0x4c, CB_HEAD = 0x51, CB_CHUNK_CENTER = 0x5c,
+    CB_REMOVE = 0x4b, CB_CLEAR_EFFECT = 0x4c, CB_RESPAWN = 0x50, CB_HEAD = 0x51, CB_CHUNK_CENTER = 0x5c,
     CB_SPAWN_POINT = 0x5f, CB_DISPLAY_OBJECTIVE = 0x60, CB_METADATA = 0x61, CB_VELOCITY = 0x63,
     CB_EQUIPMENT = 0x64, CB_EXPERIENCE = 0x65, CB_HEALTH = 0x66,
     CB_HELD_SLOT = 0x67, CB_OBJECTIVE = 0x68, CB_SET_SCORE = 0x6c,
@@ -77,7 +77,7 @@ enum {
     SB_INTERACT = 0x19, SB_KEEPALIVE = 0x1b, SB_MOVE = 0x1d,
     SB_MOVE_LOOK = 0x1e, SB_LOOK = 0x1f, SB_GROUND = 0x20, SB_DIG = 0x28,
     SB_PLAYER_ACTION = 0x29, SB_PLAYER_INPUT = 0x2a,
-    SB_HELD_SLOT = 0x34, SB_SWING = 0x3c, SB_USE_ON = 0x3f, SB_USE_ITEM = 0x40
+    SB_SELECT_TRADE = 0x32, SB_HELD_SLOT = 0x34, SB_SWING = 0x3c, SB_USE_ON = 0x3f, SB_USE_ITEM = 0x40
 };
 
 enum { AIR = 0, STONE = 1, ANDESITE = 7, SMOOTH_STONE = 13278,
@@ -115,6 +115,7 @@ typedef struct {
 typedef struct {
     int fd;
     enum State state;
+    unsigned dimension;
     bool closed, drain, grounded, falling, sprinting, moved, status_sent;
     bool using_shield, sneaking, armored, eating, totem;
     bool ping_sampled, web_operator;
@@ -134,10 +135,16 @@ typedef struct {
     struct {
         SurvivalStack slots[SURVIVAL_SLOTS], cursor, table[10];
         WorldContainer *container;
+        SurvivalStack merchant_preview, merchant_empty;
+        uint32_t merchant_id;
+        unsigned selected_offer;
         int chunk_x, chunk_z, dig_x, dig_y, dig_z;
         int table_x, table_y, table_z;
         double home_x, home_y, home_z;
         uint64_t next_edit, dig_at, next_save, next_meal, last_time_sync, next_food_tick, sleep_until;
+        uint64_t portal_started, portal_until;
+        double return_x, return_y, return_z;
+        bool has_return;
         unsigned dig_state, food, exertion;
         unsigned chunk_pending, chunk_batches;
         uint8_t chunk_state[CHUNK_WINDOW_CELLS];
@@ -395,7 +402,12 @@ static void broadcast(const Packet *p, const Client *except)
 {
     for (size_t i = 0; i < MAX_CLIENTS; ++i) {
         Client *c = &clients[i];
-        if (playing(c) && c != except) send_packet(c, p);
+        if (!playing(c) || c == except) continue;
+        bool local = p->data[0] == CB_ENTITY_POSITION || p->data[0] == CB_HEAD ||
+                     p->data[0] == CB_EQUIPMENT || p->data[0] == CB_SWING ||
+                     p->data[0] == CB_METADATA || p->data[0] == CB_ENTITY_STATUS ||
+                     p->data[0] == CB_VELOCITY || p->data[0] == CB_DAMAGE;
+        if (!survival_mode || !local || c->dimension == active_dimension) send_packet(c, p);
     }
 }
 
@@ -689,9 +701,13 @@ static void configure(Client *c)
     for (size_t i = 0; i < ARRAY_COUNT(defaults); ++i) {
         if (survival_mode && !strcmp(defaults[i].key, "minecraft:worldgen/biome")) {
             static const char *const biomes[] = {
-                "plains", "forest", "desert", "taiga", "meadow", "snowy_slopes", "jagged_peaks", "ocean"
+                "plains", "forest", "desert", "taiga", "meadow", "snowy_slopes", "jagged_peaks", "ocean",
+                "nether_wastes", "the_end"
             };
             registry(c, defaults[i].key, biomes, ARRAY_COUNT(biomes));
+        } else if (survival_mode && !strcmp(defaults[i].key, "minecraft:dimension_type")) {
+            static const char *const dimensions[] = {"overworld", "the_nether", "the_end"};
+            registry(c, defaults[i].key, dimensions, ARRAY_COUNT(dimensions));
         } else registry(c, defaults[i].key, &defaults[i].entry, 1);
     }
     registry(c, "minecraft:damage_type", damage_types, ARRAY_COUNT(damage_types));
@@ -756,9 +772,11 @@ static void chunk_biomes(Packet *p, const uint8_t biomes[16])
 static void chunk_section(Packet *p, int cx, int cy, int cz, const TerrainChunk *terrain,
                           unsigned *tops, const uint8_t biomes[16])
 {
-    unsigned palette[64] = {AIR};
+    unsigned palette[256] = {AIR};
     unsigned palette_count = 1;
+    uint16_t states[4096] = {0};
     uint8_t indices[4096] = {0};
+    bool direct = false;
     unsigned count = 0;
     if (survival_mode || ((cy == 3 || cy == 4) && cx >= -1 && cx <= 0 && cz >= -1 && cz <= 0)) {
         for (unsigned i = 0; i < 4096; ++i) {
@@ -767,13 +785,18 @@ static void chunk_section(Packet *p, int cx, int cy, int cz, const TerrainChunk 
             int z = cz * 16 + (int)((i >> 4) & 15);
             unsigned block = terrain ? terrain->block[y - WORLD_MIN_Y][i & 255] : arena_block(x, y, z);
             if (block == AIR) continue;
+            states[i] = (uint16_t)block;
             if (!survival_mode || block != S_TORCH)
-                tops[i & 255] = (unsigned)(y - WORLD_MIN_Y + 1);
+                tops[i & 255] = (unsigned)(y - world_min_y() + 1);
             ++count;
+            if (direct) continue;
             unsigned index = 1;
             while (index < palette_count && palette[index] != block) ++index;
             if (index == palette_count) {
-                if (palette_count == ARRAY_COUNT(palette)) abort();
+                if (palette_count == ARRAY_COUNT(palette)) {
+                    direct = true;
+                    continue;
+                }
                 palette[palette_count++] = block;
             }
             indices[i] = (uint8_t)index;
@@ -781,20 +804,22 @@ static void chunk_section(Packet *p, int cx, int cy, int cz, const TerrainChunk 
     }
 
     be(p, count, 2);
-    if (count == 4096 && palette_count == 2) {
+    if (!direct && count == 4096 && palette_count == 2) {
         u8(p, 0);
         var(p, palette[1]);
     } else if (count) {
-        unsigned bits = 4;
-        while ((1u << bits) < palette_count) ++bits;
+        unsigned bits = direct ? 15 : 4; /* 1.21.10 global block-state registry. */
+        while (!direct && (1u << bits) < palette_count) ++bits;
         unsigned per_long = 64 / bits;
         u8(p, (uint8_t)bits);
-        var(p, palette_count);
-        for (size_t i = 0; i < palette_count; ++i) var(p, palette[i]);
+        if (!direct) {
+            var(p, palette_count);
+            for (size_t i = 0; i < palette_count; ++i) var(p, palette[i]);
+        }
         for (unsigned start = 0; start < 4096; start += per_long) {
             uint64_t packed = 0;
             for (unsigned i = start; i < start + per_long && i < 4096; ++i)
-                packed |= (uint64_t)indices[i] << (bits * (i - start));
+                packed |= (uint64_t)(direct ? states[i] : indices[i]) << (bits * (i - start));
             be(p, packed, 8);
         }
     } else {
@@ -804,6 +829,16 @@ static void chunk_section(Packet *p, int cx, int cy, int cz, const TerrainChunk 
     chunk_biomes(p, biomes);
 }
 
+static int chunk_block_entity_type(unsigned state)
+{
+    switch (state) {
+    case S_FURNACE: return 0;
+    case S_CHEST: return 1;
+    case S_END_PORTAL: return 14;
+    default: return -1;
+    }
+}
+
 static void chunk_block_entities(Packet *p, const TerrainChunk *terrain)
 {
     unsigned count = 0;
@@ -811,17 +846,18 @@ static void chunk_block_entities(Packet *p, const TerrainChunk *terrain)
         for (unsigned y = 0; y <= terrain->highest; ++y)
             for (unsigned i = 0; i < 256; ++i) {
                 unsigned state = terrain->block[y][i];
-                if (state == S_CHEST || state == S_FURNACE) ++count;
+                if (chunk_block_entity_type(state) >= 0) ++count;
             }
     var(p, count);
     if (!count) return;
     for (unsigned y = 0; y <= terrain->highest; ++y)
         for (unsigned i = 0; i < 256; ++i) {
             unsigned state = terrain->block[y][i];
-            if (state != S_CHEST && state != S_FURNACE) continue;
+            int type = chunk_block_entity_type(state);
+            if (type < 0) continue;
             u8(p, (uint8_t)((i & 15) * 16 + (i >> 4)));
             be(p, (uint16_t)((int)y + WORLD_MIN_Y), 2);
-            var(p, state == S_CHEST ? 1 : 0);
+            var(p, (unsigned)type);
             be(p, 0x0a00, 2); /* Empty anonymous compound. */
         }
 }
@@ -837,7 +873,7 @@ static size_t chunk_packet(Packet *p, int cx, int cz)
             biomes[i] = (uint8_t)survival_biome(cx * 16 + 2 + 4 * (int)(i % 4),
                                                cz * 16 + 2 + 4 * (int)(i / 4));
     }
-    for (int y = -4; y < SECTION_COUNT - 4; ++y)
+    for (int y = world_min_y() / 16; y <= world_max_y() / 16; ++y)
         chunk_section(&sections, cx, y, cz, terrain, tops, biomes);
 
     uint64_t heights[37] = {0}; /* 7 nine-bit heights per long, relative to min Y. */
@@ -1012,7 +1048,7 @@ static void survival_lighting_changed(int x, int z)
     invalidate_chunk_work(min_x, max_x, min_z, max_z);
     for (size_t i = 0; i < MAX_CLIENTS; ++i) {
         Client *c = &clients[i];
-        if (!playing(c) || !c->survival.chunks_sent) continue;
+        if (!playing(c) || c->dimension != active_dimension || !c->survival.chunks_sent) continue;
         for (int zc = min_z; zc <= max_z; ++zc)
             for (int xc = min_x; xc <= max_x; ++xc) {
                 int dx = xc - c->survival.chunk_x, dz = zc - c->survival.chunk_z;
@@ -1185,6 +1221,7 @@ static void write_survival_stack(Packet *p, SurvivalStack stack)
 
 static unsigned survival_menu_size(const Client *c)
 {
+    if (c->survival.merchant_id) return 3;
     return c->survival.container ? (c->survival.container->block == S_FURNACE ? 3 : 27) :
            c->survival.crafting_table ? 10 : 0;
 }
@@ -1194,6 +1231,10 @@ static SurvivalStack *survival_slot(Client *c, unsigned index)
     unsigned size = survival_menu_size(c);
     if (!size) return &c->survival.slots[index];
     if (index >= size) return &c->survival.slots[9 + index - size];
+    if (c->survival.merchant_id) {
+        if (!index) return &c->survival.slots[1];
+        return index == 2 ? &c->survival.merchant_preview : &c->survival.merchant_empty;
+    }
     return c->survival.container ? &c->survival.container->slots[index] : &c->survival.table[index];
 }
 
@@ -1201,7 +1242,7 @@ static void inventory(Client *c)
 {
     Packet p = {.data = {CB_INVENTORY}, .len = 1};
     unsigned menu = survival_mode ? survival_menu_size(c) : 0;
-    var(&p, menu ? 1 : 0);
+    var(&p, survival_mode && c->survival.merchant_id ? 2 : menu ? 1 : 0);
     var(&p, inventory_revision(c));
     unsigned count = menu ? menu + 36 : SURVIVAL_SLOTS;
     var(&p, count);
@@ -1619,7 +1660,7 @@ static void play_sound(double x, double y, double z, const char *name,
     be(&p, now, 8);
     for (size_t i = 0; i < MAX_CLIENTS; ++i) {
         Client *c = &clients[i];
-        if (playing(c) && fabs(c->x - x) <= 24 && fabs(c->y - y) <= 24 && fabs(c->z - z) <= 24)
+        if (playing(c) && c->dimension == active_dimension && fabs(c->x - x) <= 24 && fabs(c->y - y) <= 24 && fabs(c->z - z) <= 24)
             send_packet(c, &p);
     }
 }
@@ -1630,13 +1671,41 @@ static void combat_sound(const Client *c, const char *name, uint64_t now)
 }
 
 static void send_velocity(Client *c, Velocity velocity, uint64_t now);
+static void locate_survival_structure(Client *c, unsigned kind)
+{
+    static const char *const name[] = {"Nether fortress", "Bastion", "End city"};
+    unsigned dimension = kind == END_CITY ? DIM_END : DIM_NETHER;
+    if (active_dimension != dimension) {
+        message(c, kind == END_CITY ? "This command works in the End." : "This command works in the Nether.", false);
+        return;
+    }
+    int spacing = structure_spacing(kind);
+    int gx = floor_div((int)floor(c->x), spacing), gz = floor_div((int)floor(c->z), spacing);
+    DimensionStructure nearest = {0};
+    double best = INFINITY;
+    for (int dz = -7; dz <= 7; ++dz)
+        for (int dx = -7; dx <= 7; ++dx) {
+            DimensionStructure s = dimension_structure(kind, gx + dx, gz + dz);
+            if (!s.radius || !world_coordinates(s.x, s.y, s.z)) continue;
+            double distance = hypot(s.x - c->x, s.z - c->z);
+            if (distance < best) { nearest = s; best = distance; }
+        }
+    char result[120];
+    if (nearest.radius)
+        snprintf(result, sizeof(result), "%s: %d, %d, %d (%.0f blocks).",
+                 name[kind], nearest.x, nearest.y + 1, nearest.z, best);
+    else snprintf(result, sizeof(result), "No %s in the search area.", name[kind]);
+    message(c, result, false);
+}
+
+static void write_spawn_info(Packet *p, const Client *c);
 
 #include "survival_game.h"
 
 static void send_commands(Client *c)
 {
     static const char *const pvp_commands[] = {"score", "copy", "armor", "lvl", "anticheat"};
-    static const char *const survival_commands[] = {"spawn", "home", "sethome", "anticheat"};
+    static const char *const survival_commands[] = {"spawn", "home", "sethome", "locateend", "locatefortress", "locatebastion", "locateendcity", "anticheat"};
     const char *const *commands = survival_mode ? survival_commands : pvp_commands;
     unsigned base_children = survival_mode ? ARRAY_COUNT(survival_commands) : ARRAY_COUNT(pvp_commands);
     unsigned root_children = base_children + (c->web_operator ? 1 : 0);
@@ -1714,6 +1783,20 @@ static void stop_training(void)
     training.copy.mode = COPY_OFF;
 }
 
+static void write_spawn_info(Packet *p, const Client *c)
+{
+    var(p, c->dimension);
+    string(p, dimension_names[c->dimension]);
+    be(p, 0, 8);
+    u8(p, survival_mode ? 0 : 2);
+    u8(p, 255);
+    u8(p, 0);
+    u8(p, !survival_mode);
+    u8(p, 0);
+    var(p, 0);
+    var(p, c->dimension == DIM_NETHER ? 32 : c->dimension == DIM_END ? 0 : 63);
+}
+
 static void join_world(Client *c, uint64_t now)
 {
     bool used[MAX_PLAYERS] = {false};
@@ -1740,7 +1823,9 @@ static void join_world(Client *c, uint64_t now)
     c->next_ping = now + 1000;
     place_at_spawn(c, now);
     if (survival_mode) {
+        active_dimension = DIM_OVERWORLD;
         load_survival_player(c);
+        active_dimension = c->dimension;
         c->survival.next_save = now + 15000;
         c->survival.next_food_tick = now + 4000;
     } else {
@@ -1751,24 +1836,15 @@ static void join_world(Client *c, uint64_t now)
     Packet p = {.data = {CB_JOIN}, .len = 1};
     be(&p, c->id, 4);
     u8(&p, 0);
-    var(&p, 1);
-    string(&p, WORLD);
+    var(&p, survival_mode ? DIM_COUNT : 1);
+    for (unsigned i = 0; i < (survival_mode ? DIM_COUNT : 1u); ++i) string(&p, dimension_names[i]);
     var(&p, MAX_PLAYERS);
     var(&p, survival_mode ? (unsigned)survival_view_distance : VIEW_DISTANCE);
     var(&p, VIEW_DISTANCE);
     u8(&p, 0); /* Debug, respawn screen, limited crafting */
     u8(&p, 0);
     u8(&p, 0);
-    var(&p, 0); /* Dimension type network ID */
-    string(&p, WORLD);
-    be(&p, 0, 8); /* Seed hash */
-    u8(&p, survival_mode ? 0 : 2);
-    u8(&p, 255);
-    u8(&p, 0); /* Debug world */
-    u8(&p, !survival_mode); /* Flat world */
-    u8(&p, 0); /* No previous death location */
-    var(&p, 0);
-    var(&p, 63);
+    write_spawn_info(&p, c);
     u8(&p, 0);
     send_packet(c, &p);
 
@@ -1791,7 +1867,7 @@ static void join_world(Client *c, uint64_t now)
         send_packet(c, &p);
     }
     p = (Packet){.data = {CB_SPAWN_POINT}, .len = 1};
-    string(&p, WORLD);
+    string(&p, dimension_names[c->dimension]);
     be(&p, survival_mode ? (unsigned)(surface_height(0, 0) + 1) : ARENA_FLOOR, 8);
     f32(&p, 0);
     f32(&p, 0);
@@ -1811,8 +1887,13 @@ static void join_world(Client *c, uint64_t now)
     for (size_t i = 0; i < MAX_CLIENTS; ++i) {
         Client *other = &clients[i];
         if (!playing(other) || other == c) continue;
-        show_player(c, other);
-        show_player(other, c);
+        if (c->dimension == other->dimension) {
+            show_player(c, other);
+            show_player(other, c);
+        } else {
+            tab_add(c, other);
+            tab_add(other, c);
+        }
     }
 
     char announcement[96];
@@ -2728,12 +2809,15 @@ static void block_action(Client *c, uint32_t id, Reader *r, uint64_t now)
     uint32_t action = read_var(r);
     uint64_t pos = read_be(r, 8);
     unsigned face;
+    float hit_y = 0.5f;
     if (id == SB_DIG) {
         face = (unsigned)read_be(r, 1);
     } else {
         face = read_var(r);
-        read_be(r, 8); /* Cursor x/y */
-        read_be(r, 6); /* Cursor z, two flags */
+        read_float(r); /* Cursor x. */
+        hit_y = read_float(r);
+        read_be(r, 6); /* Cursor z, two flags. */
+        if (!isfinite(hit_y) || hit_y < -0.001f || hit_y > 1.001f) return;
     }
     uint32_t sequence = read_var(r);
     if (!done(r)) return;
@@ -2767,7 +2851,7 @@ static void block_action(Client *c, uint32_t id, Reader *r, uint64_t now)
     if (y >= (1 << 11)) y -= 1 << 12;
     if (z >= (1 << 25)) z -= 1 << 26;
     if (survival_mode) {
-        survival_edit(c, id, action, face, x, y, z, now);
+        survival_edit(c, id, action, face, x, y, z, hit_y, now);
         Packet p = {.data = {CB_BLOCK_ACK}, .len = 1};
         var(&p, sequence);
         send_packet(c, &p);
@@ -2815,6 +2899,7 @@ static bool normalize_chat(char *text)
 
 static void handle_play(Client *c, uint32_t id, Reader *r, uint64_t now)
 {
+    active_dimension = c->dimension;
     switch (id) {
     case SB_CHAT: {
         char text[769];
@@ -2887,11 +2972,16 @@ static void handle_play(Client *c, uint32_t id, Reader *r, uint64_t now)
     }
     case SB_INTERACT: {
         uint32_t target = read_var(r);
-        if (read_var(r) != 1) break; /* Attack */
+        uint32_t action = read_var(r);
+        if (action > 2) break;
+        if (action == 2) { read_float(r); read_float(r); read_float(r); }
+        uint32_t hand = action == 1 ? 0 : read_var(r);
         read_be(r, 1);
         if (!done(r)) break;
-        if (survival_mode) attack_survival_mob(c, target, now);
-        else validate_player_attack(c, target, now);
+        if (action == 1) {
+            if (survival_mode) attack_survival_mob(c, target, now);
+            else validate_player_attack(c, target, now);
+        } else if (survival_mode && hand == 0) open_survival_trade(c, target, now);
         break;
     }
     case SB_SWING: {
@@ -2912,6 +3002,11 @@ static void handle_play(Client *c, uint32_t id, Reader *r, uint64_t now)
         equipment(NULL, c);
         break;
     }
+    case SB_SELECT_TRADE: {
+        unsigned offer = read_var(r);
+        if (survival_mode && done(r)) select_survival_trade(c, offer, now);
+        break;
+    }
     case SB_CONTAINER_CLICK:
         if (survival_mode) survival_click(c, r, now);
         else inventory(c);
@@ -2920,7 +3015,8 @@ static void handle_play(Client *c, uint32_t id, Reader *r, uint64_t now)
         if (survival_mode) {
             unsigned window = read_var(r);
             if (done(r)) {
-                if (window == 1) close_survival_menu(c, false);
+                if (window == (c->survival.merchant_id ? 2u : 1u))
+                    close_survival_menu(c, false);
                 else if (window == 0 && !survival_menu_size(c))
                     close_personal_crafting(c, now);
             }
@@ -2960,6 +3056,24 @@ static void handle_play(Client *c, uint32_t id, Reader *r, uint64_t now)
             break;
         }
         if (survival_mode) {
+            if (!strcmp(command, "locateend")) {
+                snprintf(text, sizeof(text), "End portal chamber: %d, %d, %d (Overworld).",
+                         END_VAULT_X, end_vault_floor() + 1, END_VAULT_Z);
+                message(c, text, false);
+                break;
+            }
+            if (!strcmp(command, "locatefortress") || !strcmp(command, "locatebastion") ||
+                !strcmp(command, "locateendcity")) {
+                locate_survival_structure(c, !strcmp(command, "locatefortress") ? NETHER_FORTRESS :
+                    !strcmp(command, "locatebastion") ? NETHER_BASTION : END_CITY);
+                break;
+            }
+            if (c->dimension) {
+                if (!strcmp(command, "spawn") || !strcmp(command, "home"))
+                    survival_change_dimension(c, DIM_OVERWORLD, false, now);
+                else if (!strcmp(command, "sethome")) message(c, "Homes are saved in the Overworld.", false);
+                break;
+            }
             if (!strcmp(command, "sethome")) {
                 if (!c->pending_teleport && c->grounded &&
                     survival_body_clear(c->x, c->y, c->z, false) &&
@@ -3234,6 +3348,7 @@ static void close_client(Client *c, uint64_t now)
     c->closed = true;
     if (c->state == PLAY) {
         if (survival_mode) {
+            active_dimension = c->dimension;
             clear_drop_visibility(c);
             clear_mob_visibility(c);
             save_survival_player(c);
@@ -3266,6 +3381,7 @@ static void tick(uint64_t now)
     for (size_t i = 0; i < MAX_CLIENTS; ++i) {
         Client *c = &clients[i];
         if (!playing(c)) continue;
+        active_dimension = c->dimension;
         if (c->pending_teleport && now - c->anticheat.teleported_at >= 8000) {
             anticheat_disconnect(c, "Movement synchronization timed out.", now);
             continue;
@@ -3287,14 +3403,17 @@ static void tick(uint64_t now)
         be(&p, c->pending_ping, 8);
         send_packet(c, &p);
     }
+    active_dimension = DIM_OVERWORLD;
     if (training.opponent) tick_consumables(&training.player, now);
     tick_training(now);
     if (training.opponent) remember_pose(&training.player, now);
     if (survival_mode) {
         tick_survival_drops(now);
         tick_survival_mobs(now);
+        tick_survival_projectiles(now);
         tick_world_containers(now);
         tick_survival_crops(now);
+        tick_survival_fluids(now);
         tick_survival_sleep(now);
         static size_t cursor;
         uint64_t deadline = monotonic_ns() + 12000000;
@@ -3303,6 +3422,7 @@ static void tick(uint64_t now)
             size_t i = (cursor + offset) % MAX_CLIENTS;
             Client *c = &clients[i];
             if (!playing(c) || !c->survival.chunks_sent) continue;
+            active_dimension = c->dimension;
             if (stream_survival_chunks(c, deadline, &budget) && monotonic_ns() >= deadline) {
                 cursor = (i + 1) % MAX_CLIENTS;
                 return;

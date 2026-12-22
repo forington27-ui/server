@@ -27,15 +27,20 @@ enum {
     I_IRON_HELMET = 966, I_IRON_CHEST = 967, I_IRON_LEGS = 968, I_IRON_BOOTS = 969,
     I_MUTTON = 1259, I_COOKED_MUTTON = 1260, I_ROTTEN_FLESH = 1114
 };
+#include "survival_iron.h"
+
 enum { BIOME_PLAINS, BIOME_FOREST, BIOME_DESERT, BIOME_TAIGA, BIOME_MEADOW,
        BIOME_SLOPES, BIOME_PEAKS, BIOME_OCEAN };
 
 typedef struct { uint16_t item; uint8_t count; } SurvivalStack;
-typedef struct { int x, y, z; unsigned state; bool used; } WorldEdit;
+enum { DIM_OVERWORLD, DIM_NETHER, DIM_END, DIM_COUNT };
+static _Thread_local unsigned active_dimension;
+typedef struct { int x, y, z; unsigned state, dimension; bool used; } WorldEdit;
 typedef struct WorldContainer {
     struct WorldContainer *next;
     int x, y, z;
-    unsigned block, fuel;
+    unsigned block, fuel, dimension;
+    unsigned cooking_item;
     uint64_t cook_at;
     SurvivalStack slots[27];
 } WorldContainer;
@@ -83,6 +88,9 @@ static double terrain_noise(int x, int z, int spacing, int layer)
     return blend(a, b, v) / UINT32_MAX;
 }
 
+static int raw_surface_height(int x, int z);
+#include "survival_dimensions.h"
+
 static int raw_surface_height(int x, int z)
 {
     double hills = terrain_noise(x, z, 96, 1);
@@ -120,6 +128,7 @@ static Cabin nearby_cabin(int x, int z)
 
 static int surface_height(int x, int z)
 {
+    if (active_dimension) return dimension_surface(x, z);
     int original = raw_surface_height(x, z);
     if (world_generator < 2) return original;
     Cabin cabin = nearby_cabin(x, z);
@@ -146,10 +155,28 @@ static unsigned biome_at_height(int x, int z, int surface)
     return moisture > 0.53 ? BIOME_FOREST : BIOME_PLAINS;
 }
 
-static unsigned survival_biome(int x, int z) { return biome_at_height(x, z, surface_height(x, z)); }
+static unsigned survival_biome(int x, int z) {
+    if (active_dimension) return active_dimension == DIM_NETHER ? 8 : 9;
+    return biome_at_height(x, z, surface_height(x, z));
+}
+
+static unsigned generated_ore(int x, int y, int z)
+{
+    uint32_t roll = world_hash(x, y, z) % 500;
+    if (y < 38 && roll < 5) return S_IRON_ORE;
+    if (roll >= 5 && roll < 16) return S_COAL_ORE;
+    if (world_generator >= 2) {
+        if (y < 32 && roll >= 16 && roll < 19) return S_GOLD_ORE;
+        if (y < -14 && roll == 19) return S_DIAMOND_ORE;
+    }
+    return S_STONE;
+}
 
 static unsigned generated_block(int x, int y, int z, int surface)
 {
+    if (active_dimension) return dimension_block(x, y, z, surface);
+    unsigned vault_state;
+    if (end_vault_block(x, y, z, &vault_state)) return vault_state;
     if (y <= WORLD_MIN_Y) return S_BEDROCK;
     if (world_generator == 1 && y == surface)
         return surface <= 62 || biome_at_height(x, z, surface) == BIOME_DESERT ? S_SAND : S_GRASS;
@@ -162,19 +189,17 @@ static unsigned generated_block(int x, int y, int z, int surface)
             return S_STONE;
         }
         if (surface <= 63 || biome == BIOME_DESERT) return y >= surface - 1 ? S_SAND : S_SANDSTONE;
-        return y == surface ? S_GRASS : S_DIRT;
+        return y == surface ? S_GRASS : y == surface - 2 && terrain_noise(x,z,31,313) > .73 ? S_GRAVEL : S_DIRT;
     }
     if (y < surface) {
-        if (y >= surface - 3) return S_DIRT;
+        if (y >= surface - 3) return y == surface - 2 &&
+            terrain_noise(x, z, 31, 313) > .73 ? S_GRAVEL : S_DIRT;
         if (y > -49 && y < surface - 6) {
             double tunnel = terrain_noise(x, z, 26, 700 + floor_div(y, 9));
             int band = (y + 63) % 9;
             if ((band >= 2 && band <= 5) && tunnel > 0.81) return 0;
         }
-        uint32_t ore = world_hash(x, y, z) % 500;
-        if (y < 38 && ore < 5) return S_IRON_ORE;
-        if (ore >= 5 && ore < 16) return S_COAL_ORE;
-        return S_STONE;
+        return generated_ore(x, y, z);
     }
     if (y <= 62) return S_WATER;
     if (y > surface + 10) return 0;
@@ -225,10 +250,11 @@ static unsigned generated_block(int x, int y, int z, int surface)
     return leaves;
 }
 
-static WorldEdit *edit_slot(WorldEdit *table, size_t capacity, int x, int y, int z)
+static WorldEdit *edit_slot(WorldEdit *table, size_t capacity, int x, int y, int z, unsigned dimension)
 {
-    size_t i = world_hash(x, y, z) & (capacity - 1);
-    while (table[i].used && (table[i].x != x || table[i].y != y || table[i].z != z))
+    size_t i = (world_hash(x, y, z) ^ dimension * UINT32_C(0x9e3779b9)) & (capacity - 1);
+    while (table[i].used && (table[i].x != x || table[i].y != y || table[i].z != z ||
+           table[i].dimension != dimension))
         i = (i + 1) & (capacity - 1);
     return &table[i];
 }
@@ -241,7 +267,7 @@ static bool reserve_world_edits(unsigned count)
     if (!table) return false;
     for (size_t i = 0; i < world_edit_capacity; ++i) {
         WorldEdit e = world_edits[i];
-        if (e.used) *edit_slot(table, capacity, e.x, e.y, e.z) = e;
+        if (e.used) *edit_slot(table, capacity, e.x, e.y, e.z, e.dimension) = e;
     }
     free(world_edits);
     world_edits = table;
@@ -252,13 +278,13 @@ static bool reserve_world_edits(unsigned count)
 static bool world_coordinates(int x, int y, int z)
 {
     return x >= -SURVIVAL_LIMIT && x <= SURVIVAL_LIMIT &&
-           z >= -SURVIVAL_LIMIT && z <= SURVIVAL_LIMIT && y >= WORLD_MIN_Y && y <= WORLD_MAX_Y;
+           z >= -SURVIVAL_LIMIT && z <= SURVIVAL_LIMIT && y >= world_min_y() && y <= world_max_y();
 }
 
 static unsigned survival_block_at(int x, int y, int z, int surface)
 {
     if (world_edit_capacity) {
-        const WorldEdit *e = edit_slot(world_edits, world_edit_capacity, x, y, z);
+        const WorldEdit *e = edit_slot(world_edits, world_edit_capacity, x, y, z, active_dimension);
         if (e->used) return e->state;
     }
     return generated_block(x, y, z, surface);
@@ -271,8 +297,10 @@ static unsigned survival_block(int x, int y, int z)
 
 static bool store_world_edits(const WorldEdit *edits, unsigned count, bool persist)
 {
+    if (count < 1 || count > 12) return false;
     for (unsigned i = 0; i < count; ++i)
-        if (!world_coordinates(edits[i].x, edits[i].y, edits[i].z) || edits[i].y == WORLD_MIN_Y)
+        if (!world_coordinates(edits[i].x, edits[i].y, edits[i].z) ||
+            (edits[i].y == world_min_y() && active_dimension != DIM_END))
             return false;
     pthread_mutex_lock(&world_edits_mutex);
     bool reserved = reserve_world_edits(count);
@@ -281,9 +309,31 @@ static bool store_world_edits(const WorldEdit *edits, unsigned count, bool persi
     if (persist && world_journal) {
         off_t before = ftello(world_journal);
         bool written = before >= 0;
-        for (unsigned i = 0; i < count && written; ++i)
-            written = fprintf(world_journal, "%d %d %d %u\n", edits[i].x, edits[i].y, edits[i].z,
-                              edits[i].state) > 0;
+        if (written && count > 2) {
+            char line[512];
+            size_t length = (size_t)snprintf(line, sizeof(line), "B %u %u", active_dimension, count);
+            for (unsigned i = 0; i < count; ++i)
+                length += (size_t)snprintf(line + length, sizeof(line) - length, " %d %d %d %u",
+                                           edits[i].x, edits[i].y, edits[i].z, edits[i].state);
+            line[length++] = '\n';
+            written = fwrite(line, 1, length, world_journal) == length;
+        }
+        if (written && active_dimension == DIM_OVERWORLD && count == 1)
+            written = fprintf(world_journal, "%d %d %d %u\n", edits[0].x, edits[0].y, edits[0].z,
+                              edits[0].state) > 0;
+        if (written && active_dimension == DIM_OVERWORLD && count == 2)
+            written = fprintf(world_journal, "P %d %d %d %u %d %d %d %u\n",
+                              edits[0].x, edits[0].y, edits[0].z, edits[0].state,
+                              edits[1].x, edits[1].y, edits[1].z, edits[1].state) > 0;
+        if (written && active_dimension && count <= 2) {
+            if (count == 1)
+                written = fprintf(world_journal, "D %u %d %d %d %u\n", active_dimension,
+                                  edits[0].x, edits[0].y, edits[0].z, edits[0].state) > 0;
+            else
+                written = fprintf(world_journal, "Q %u %d %d %d %u %d %d %d %u\n", active_dimension,
+                                  edits[0].x, edits[0].y, edits[0].z, edits[0].state,
+                                  edits[1].x, edits[1].y, edits[1].z, edits[1].state) > 0;
+        }
         if (!written || fflush(world_journal) != 0) {
             if (before >= 0) {
                 clearerr(world_journal);
@@ -300,9 +350,10 @@ static bool store_world_edits(const WorldEdit *edits, unsigned count, bool persi
     }
     pthread_mutex_lock(&world_edits_mutex);
     for (unsigned i = 0; i < count; ++i) {
-        WorldEdit *e = edit_slot(world_edits, world_edit_capacity, edits[i].x, edits[i].y, edits[i].z);
+        WorldEdit *e = edit_slot(world_edits, world_edit_capacity, edits[i].x, edits[i].y, edits[i].z, active_dimension);
         if (!e->used) ++world_edit_count;
         *e = edits[i];
+        e->dimension = active_dimension;
         e->used = true;
     }
     ++world_edit_revision;
@@ -318,6 +369,8 @@ static bool store_world_edit(int x, int y, int z, unsigned state, bool persist)
 
 static unsigned placeable_state(unsigned item)
 {
+    for (size_t i = 0; i < sizeof(dimension_blocks) / sizeof(*dimension_blocks); ++i)
+        if (dimension_blocks[i].item == item) return dimension_blocks[i].block;
     switch (item) {
     case I_STONE: return S_STONE;
     case I_DIRT: return S_DIRT;
@@ -333,13 +386,47 @@ static unsigned placeable_state(unsigned item)
     case I_CHEST: return S_CHEST;
     case I_FURNACE: return S_FURNACE;
     case I_WOOL: return S_WOOL;
+    case I_GLASS: return S_GLASS;
+    case I_GRAVEL: return S_GRAVEL;
+    case I_STONE_BRICKS: return S_STONE_BRICKS;
+    case I_GOLD_ORE: return S_GOLD_ORE;
+    case I_DIAMOND_ORE: return S_DIAMOND_ORE;
+    case I_IRON_BLOCK: return S_IRON_BLOCK;
+    case I_GOLD_BLOCK: return S_GOLD_BLOCK;
+    case I_COAL_BLOCK: return S_COAL_BLOCK;
+    case I_OBSIDIAN: return S_OBSIDIAN;
+    case I_NETHERRACK: return S_NETHERRACK;
+    case I_SOUL_SAND: return S_SOUL_SAND;
+    case I_GLOWSTONE: return S_GLOWSTONE;
+    case I_END_STONE: return S_END_STONE;
+    case I_END_FRAME: return S_END_FRAME + 4;
+    case I_OAK_SLAB: return S_OAK_SLAB;
+    case I_STONE_SLAB: return S_STONE_SLAB;
+    case I_COBBLE_SLAB: return S_COBBLE_SLAB;
     default: return 0;
     }
 }
 
+static bool fluid_state(unsigned state, unsigned base)
+{
+    return state >= base && state <= base + 15;
+}
+
+static bool water_state(unsigned state) { return fluid_state(state, S_WATER); }
+static bool lava_state(unsigned state) { return fluid_state(state, S_LAVA); }
+
 static bool editable_state(unsigned state)
 {
-    return state == 0 || state == S_STONE || state == S_DIRT || state == S_COBBLE ||
+    for (size_t i = 0; i < sizeof(dimension_blocks) / sizeof(*dimension_blocks); ++i)
+        if (dimension_blocks[i].block == state) return true;
+    return state == S_GRAVEL || state == S_OBSIDIAN || state == S_NETHERRACK || state == S_SOUL_SAND ||
+           state == S_GLOWSTONE || state == S_END_STONE || state == S_END_PORTAL ||
+           (state >= S_END_FRAME && state <= S_END_FRAME + 7) ||
+           state == S_NETHER_PORTAL || state == S_NETHER_PORTAL + 1 ||
+           oak_door_state(state) || slab_bottom(state) || water_state(state) || lava_state(state) ||
+           state == S_GLASS || state == S_STONE_BRICKS || state == S_GOLD_ORE || state == S_DIAMOND_ORE ||
+           state == S_IRON_BLOCK || state == S_GOLD_BLOCK || state == S_COAL_BLOCK ||
+           state == 0 || state == S_STONE || state == S_DIRT || state == S_COBBLE ||
            state == S_PLANKS || state == S_SAND || state == S_LOG || state == S_TABLE ||
            state == S_TORCH || state == S_SNOW || state == S_ICE || state == S_SANDSTONE ||
            state == S_CHEST || state == S_FURNACE || state == S_WOOL ||
@@ -362,7 +449,7 @@ static bool open_survival_world(void)
     }
     setvbuf(world_journal, NULL, _IONBF, 0);
     rewind(world_journal);
-    char line[96];
+    char line[512];
     if (!fgets(line, sizeof(line), world_journal)) {
         world_generator = 2;
         world_seed = UINT32_C(817209);
@@ -379,10 +466,42 @@ static bool open_survival_world(void)
             if (!feof(world_journal) || previous < 0 || ftruncate(fd, previous) != 0) return false;
             break;
         }
-        int x, y, z;
-        unsigned state;
-        if (sscanf(line, "%d %d %d %u %c", &x, &y, &z, &state, &extra) != 4 ||
-            !editable_state(state) || !store_world_edit(x, y, z, state, false)) return false;
+        WorldEdit edits[12] = {0};
+        unsigned dimension = DIM_OVERWORLD;
+        unsigned count = line[0] == 'P' || line[0] == 'Q' ? 2 : 1;
+        bool valid;
+        if (line[0] == 'B') {
+            int offset = 0;
+            valid = sscanf(line, "B %u %u%n", &dimension, &count, &offset) == 2 &&
+                    count >= 3 && count <= 12;
+            for (unsigned i = 0; i < count && valid; ++i) {
+                int width = 0;
+                valid = sscanf(line + offset, " %d %d %d %u%n", &edits[i].x, &edits[i].y,
+                               &edits[i].z, &edits[i].state, &width) == 4;
+                offset += width;
+            }
+            valid = valid && line[offset] == '\n';
+        } else if (line[0] == 'P')
+            valid = sscanf(line, "P %d %d %d %u %d %d %d %u %c",
+                           &edits[0].x, &edits[0].y, &edits[0].z, &edits[0].state,
+                           &edits[1].x, &edits[1].y, &edits[1].z, &edits[1].state, &extra) == 8;
+        else if (line[0] == 'D')
+            valid = sscanf(line, "D %u %d %d %d %u %c", &dimension, &edits[0].x,
+                           &edits[0].y, &edits[0].z, &edits[0].state, &extra) == 5;
+        else if (line[0] == 'Q')
+            valid = sscanf(line, "Q %u %d %d %d %u %d %d %d %u %c", &dimension,
+                           &edits[0].x, &edits[0].y, &edits[0].z, &edits[0].state,
+                           &edits[1].x, &edits[1].y, &edits[1].z, &edits[1].state, &extra) == 9;
+        else
+            valid = sscanf(line, "%d %d %d %u %c", &edits[0].x, &edits[0].y, &edits[0].z,
+                           &edits[0].state, &extra) == 4;
+        if (!valid || dimension >= DIM_COUNT) return false;
+        for (unsigned i = 0; i < count; ++i)
+            if (!editable_state(edits[i].state)) return false;
+        active_dimension = dimension;
+        bool applied = store_world_edits(edits, count, false);
+        active_dimension = DIM_OVERWORLD;
+        if (!applied) return false;
         previous = ftello(world_journal);
     }
     return !ferror(world_journal) && fseeko(world_journal, 0, SEEK_END) == 0;
@@ -394,7 +513,9 @@ static unsigned stack_limit(unsigned item)
     case I_WOOD_PICK: case I_STONE_PICK: case I_WOOD_AXE: case I_STONE_AXE:
     case I_WOOD_SWORD: case I_STONE_SWORD: return 1;
     case I_IRON_SWORD: case I_IRON_PICK: case I_IRON_AXE: return 1;
-    case I_HOE: case I_BED: return 1;
+    case I_HOE: case I_BED: case I_WATER_BUCKET: case I_LAVA_BUCKET: case I_FLINT_STEEL:
+    case I_DIAMOND_SWORD: case I_DIAMOND_PICK: case I_DIAMOND_AXE: return 1;
+    case I_BUCKET: return 16;
     case I_IRON_HELMET: case I_IRON_CHEST: case I_IRON_LEGS: case I_IRON_BOOTS: return 1;
     default: return 64;
     }

@@ -11,6 +11,7 @@ typedef struct {
     enum WorkState state;
     bool stale;
     int x, z;
+    unsigned dimension;
     uint32_t owner;
     uint64_t order;
     size_t lighting_offset;
@@ -75,6 +76,7 @@ static void *chunk_worker(void *unused)
 
         bool built = refresh_lighting_edits();
         if (built) {
+            active_dimension = work->dimension;
             work->packet.len = 0;
             work->lighting_offset = chunk_packet(&work->packet, work->x, work->z);
         }
@@ -115,7 +117,7 @@ static const ChunkWork *request_chunk(const Client *c, int x, int z)
         ChunkWork *work = &chunk_work[i];
         if (work->owner == c->id && (work->state == WORK_QUEUED || work->state == WORK_RUNNING))
             ++owned;
-        if (work->state != WORK_FREE && !work->stale && work->x == x && work->z == z) {
+        if (work->state != WORK_FREE && !work->stale && work->dimension == c->dimension && work->x == x && work->z == z) {
             bool ready = work->state == WORK_READY;
             if (ready) work->order = ++chunk_order_serial;
             pthread_mutex_unlock(&chunk_mutex);
@@ -129,6 +131,7 @@ static const ChunkWork *request_chunk(const Client *c, int x, int z)
     unsigned allowance = live_players > 1 ? CHUNK_QUEUE_LIMIT / live_players : CHUNK_PREFETCH_PER_PLAYER;
     if (replace && owned < allowance && chunk_in_flight < CHUNK_QUEUE_LIMIT) {
         replace->x = x;
+        replace->dimension = c->dimension;
         replace->z = z;
         replace->owner = c->id;
         replace->order = ++chunk_order_serial;
@@ -146,7 +149,7 @@ static void invalidate_chunk_work(int min_x, int max_x, int min_z, int max_z)
     pthread_mutex_lock(&chunk_mutex);
     for (size_t i = 0; i < ARRAY_COUNT(chunk_work); ++i) {
         ChunkWork *work = &chunk_work[i];
-        if (work->state == WORK_FREE || work->x < min_x || work->x > max_x ||
+        if (work->state == WORK_FREE || work->dimension != active_dimension || work->x < min_x || work->x > max_x ||
             work->z < min_z || work->z > max_z) continue;
         if (work->state == WORK_RUNNING) {
             work->stale = true;
@@ -167,7 +170,7 @@ static void cancel_distant_chunk_work(void)
         bool wanted = false;
         for (size_t j = 0; j < MAX_CLIENTS; ++j) {
             const Client *c = &clients[j];
-            if (playing(c) && c->survival.chunks_sent &&
+            if (playing(c) && c->dimension == work->dimension && c->survival.chunks_sent &&
                 abs(c->survival.chunk_x - work->x) <= survival_view_distance &&
                 abs(c->survival.chunk_z - work->z) <= survival_view_distance) {
                 wanted = true;

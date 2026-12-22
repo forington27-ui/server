@@ -254,7 +254,9 @@ def main():
         raise SystemExit("Usage: python3 dashboard.py ./pvp-server [arguments]")
     token = os.environ.get("MC_DASHBOARD_TOKEN", "").encode("utf-8")
     if token and (len(token) < 32 or any(b < 33 or b > 126 for b in token)):
-        raise SystemExit("MC_DASHBOARD_TOKEN must contain at least 32 printable ASCII characters without spaces.")
+        print("Dashboard admin disabled: MC_DASHBOARD_TOKEN must contain at least 32 printable ASCII characters without spaces.",
+              file=sys.stderr, flush=True)
+        token = b""
     address = (os.environ.get("MC_WEB_BIND", "127.0.0.1"), int(os.environ.get("MC_WEB_PORT", "8080")))
     game = Game(sys.argv[1:])
     stopping = threading.Event()
@@ -265,7 +267,12 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     try:
-        with Dashboard(address, game, token) as web:
+        try:
+            web = Dashboard(address, game, token)
+        except OSError as err:
+            print(f"Cannot start dashboard on {address[0]}:{address[1]}: {err}", file=sys.stderr, flush=True)
+            return 1
+        with web:
             web.timeout = 0.5
             print(f"Minecraft dashboard listening on http://{address[0]}:{address[1]}", flush=True)
             while game.process.poll() is None and not stopping.is_set():

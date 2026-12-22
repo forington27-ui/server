@@ -14,6 +14,7 @@
 typedef struct {
     bool valid;
     int x, z;
+    unsigned dimension;
     unsigned highest;
     uint64_t used;
     uint16_t block[LIGHT_LAYERS][256];
@@ -22,6 +23,7 @@ typedef struct {
 typedef struct {
     bool valid;
     int x, z;
+    unsigned dimension;
     uint64_t used, sky_mask, block_mask;
     uint8_t sky[LIGHT_SECTIONS][LIGHT_BYTES];
     uint8_t block[LIGHT_SECTIONS][LIGHT_BYTES];
@@ -38,14 +40,14 @@ static struct {
     uint32_t next[LIGHT_CELLS], head[16];
 } light_work;
 
-enum { LIGHT_AIR, LIGHT_FILTER, LIGHT_SOLID, LIGHT_TORCH };
+enum { LIGHT_AIR, LIGHT_FILTER, LIGHT_SOLID, LIGHT_TORCH, LIGHT_EMITTER };
 
 static TerrainChunk *terrain_chunk(int cx, int cz)
 {
     TerrainChunk *slot = &terrain_cache[0];
     for (size_t i = 0; i < ARRAY_COUNT(terrain_cache); ++i) {
         TerrainChunk *c = &terrain_cache[i];
-        if (c->valid && c->x == cx && c->z == cz) {
+        if (c->valid && c->dimension == active_dimension && c->x == cx && c->z == cz) {
             c->used = ++terrain_clock;
             return c;
         }
@@ -55,6 +57,7 @@ static TerrainChunk *terrain_chunk(int cx, int cz)
     memset(slot->block, 0, sizeof(slot->block));
     slot->valid = true;
     slot->x = cx;
+    slot->dimension = active_dimension;
     slot->z = cz;
     slot->used = ++terrain_clock;
     slot->highest = 0;
@@ -62,10 +65,18 @@ static TerrainChunk *terrain_chunk(int cx, int cz)
         int x = cx * 16 + (int)(column & 15), z = cz * 16 + (int)(column >> 4);
         int surface = surface_height(x, z);
         int last_layer = INT32_MIN;
+        int vault_floor = !active_dimension && end_vault_column(x, z) ? end_vault_floor() : INT32_MIN;
         double tunnel = 0;
-        for (int y = WORLD_MIN_Y; y <= surface + 10; ++y) {
+        DimensionStructure structures[STRUCTURE_COUNT] = {0};
+        dimension_structure_columns(x, z, structures);
+        int last_y = active_dimension == DIM_NETHER ? 127 : surface + 10;
+        if (structures[END_CITY].radius && last_y < structures[END_CITY].y + 16)
+            last_y = structures[END_CITY].y + 16;
+        for (int y = world_min_y(); y <= last_y; ++y) {
             unsigned state;
-            if (y > WORLD_MIN_Y && y < surface - 3) {
+            if (active_dimension) state = terrain_dimension_block(x, y, z, surface, structures);
+            else if (y >= vault_floor && y <= vault_floor + 5) state = generated_block(x, y, z, surface);
+            else if (y > WORLD_MIN_Y && y < surface - 3) {
                 if (y > -49 && y < surface - 6) {
                     int layer = floor_div(y, 9);
                     if (last_layer != layer) {
@@ -73,10 +84,12 @@ static TerrainChunk *terrain_chunk(int cx, int cz)
                         last_layer = layer;
                     }
                     int band = (y + 63) % 9;
-                    if (band >= 2 && band <= 5 && tunnel > 0.81) continue;
+                    if (band >= 2 && band <= 5 && tunnel > 0.81) {
+                        if (y < -39) slot->block[y - WORLD_MIN_Y][column] = S_LAVA;
+                        continue;
+                    }
                 }
-                uint32_t ore = world_hash(x, y, z) % 500;
-                state = y < 38 && ore < 5 ? S_IRON_ORE : ore >= 5 && ore < 16 ? S_COAL_ORE : S_STONE;
+                state = generated_ore(x, y, z);
             } else {
                 state = generated_block(x, y, z, surface);
             }
@@ -86,7 +99,7 @@ static TerrainChunk *terrain_chunk(int cx, int cz)
         }
         if (!lighting_edit_capacity) continue;
         for (unsigned y = 1; y < LIGHT_LAYERS; ++y) {
-            const WorldEdit *e = edit_slot(lighting_edits, lighting_edit_capacity, x, (int)y + WORLD_MIN_Y, z);
+            const WorldEdit *e = edit_slot(lighting_edits, lighting_edit_capacity, x, (int)y + WORLD_MIN_Y, z, active_dimension);
             if (!e->used) continue;
             slot->block[y][column] = (uint16_t)e->state;
             if (e->state && y > slot->highest) slot->highest = y;
@@ -97,9 +110,10 @@ static TerrainChunk *terrain_chunk(int cx, int cz)
 
 static uint8_t light_material(unsigned block)
 {
-    if (block == AIR || block == S_SHORT_GRASS || (block >= S_WHEAT && block <= S_WHEAT + 7)) return LIGHT_AIR;
-    if (block == S_LEAVES || block == S_WATER || block == S_ICE) return LIGHT_FILTER;
-    if (block == S_TORCH) return LIGHT_TORCH;
+    if (block == AIR || block == S_GLASS || oak_door_state(block) || block == S_SHORT_GRASS || (block >= S_WHEAT && block <= S_WHEAT + 7)) return LIGHT_AIR;
+    if (block == S_LEAVES || water_state(block) || block == S_ICE) return LIGHT_FILTER;
+    if (block == S_TORCH || block == S_END_ROD) return LIGHT_TORCH;
+    if (block == S_GLOWSTONE || (block >= S_LAVA && block < S_LAVA + 16)) return LIGHT_EMITTER;
     return LIGHT_SOLID;
 }
 
@@ -192,6 +206,8 @@ static void calculate_chunk_light(ChunkLighting *result, int cx, int cz)
         }
     }
 
+    result->sky_mask = 0;
+    if (!active_dimension) {
     memset(light_work.level, 0, layers * LIGHT_PLANE);
     memset(light_work.head, 255, sizeof(light_work.head));
     for (uint32_t column = 0; column < LIGHT_PLANE; ++column)
@@ -214,11 +230,13 @@ static void calculate_chunk_light(ChunkLighting *result, int cx, int cz)
     }
     spread_light(layers);
     result->sky_mask = pack_light(result->sky, layers, true);
+    }
 
     memset(light_work.level, 0, layers * LIGHT_PLANE);
     memset(light_work.head, 255, sizeof(light_work.head));
     for (uint32_t cell = 0; cell < (highest + 1) * LIGHT_PLANE; ++cell)
         if (light_work.material[cell] == LIGHT_TORCH) queue_light(cell, 14);
+        else if (light_work.material[cell] == LIGHT_EMITTER) queue_light(cell, 15);
     spread_light(layers);
     result->block_mask = pack_light(result->block, layers, false);
 }
@@ -228,7 +246,7 @@ static ChunkLighting *chunk_lighting(int cx, int cz)
     ChunkLighting *slot = &lighting_cache[0];
     for (size_t i = 0; i < ARRAY_COUNT(lighting_cache); ++i) {
         ChunkLighting *c = &lighting_cache[i];
-        if (c->valid && c->x == cx && c->z == cz) {
+        if (c->valid && c->dimension == active_dimension && c->x == cx && c->z == cz) {
             c->used = ++lighting_clock;
             return c;
         }
@@ -236,6 +254,7 @@ static ChunkLighting *chunk_lighting(int cx, int cz)
     }
     calculate_chunk_light(slot, cx, cz);
     slot->x = cx;
+    slot->dimension = active_dimension;
     slot->z = cz;
     slot->valid = true;
     slot->used = ++lighting_clock;
@@ -263,13 +282,16 @@ static void light_arrays(Packet *p, uint64_t mask, uint8_t sections[LIGHT_SECTIO
 static void write_survival_lighting(Packet *p, int x, int z)
 {
     ChunkLighting *light = chunk_lighting(x, z);
-    uint64_t sections = (UINT64_C(1) << LIGHT_SECTIONS) - 1;
-    light_bitset(p, light->sky_mask);
-    light_bitset(p, light->block_mask);
-    light_bitset(p, sections ^ light->sky_mask);
-    light_bitset(p, sections ^ light->block_mask);
-    light_arrays(p, light->sky_mask, light->sky);
-    light_arrays(p, light->block_mask, light->block);
+    unsigned skip = active_dimension ? 4 : 0;
+    uint64_t sections = (UINT64_C(1) << (active_dimension ? 18 : LIGHT_SECTIONS)) - 1;
+    uint64_t sky = (light->sky_mask >> skip) & sections;
+    uint64_t block = (light->block_mask >> skip) & sections;
+    light_bitset(p, sky);
+    light_bitset(p, block);
+    light_bitset(p, sections ^ sky);
+    light_bitset(p, sections ^ block);
+    light_arrays(p, sky, light->sky + skip);
+    light_arrays(p, block, light->block + skip);
 }
 
 #endif

@@ -59,7 +59,7 @@ enum {
     CB_SET_SLOT = 0x14, CB_COOLDOWN = 0x16, CB_DAMAGE = 0x19,
     CB_DISCONNECT = 0x20, CB_ENTITY_STATUS = 0x22, CB_ENTITY_POSITION = 0x23, CB_UNLOAD_CHUNK = 0x25,
     CB_GAME_EVENT = 0x26, CB_HURT = 0x29, CB_KEEPALIVE = 0x2b,
-    CB_CHUNK = 0x2c, CB_PARTICLE = 0x2e, CB_UPDATE_LIGHT = 0x2f, CB_JOIN = 0x30,
+    CB_CHUNK = 0x2c, CB_PARTICLE = 0x2e, CB_UPDATE_LIGHT = 0x2f, CB_JOIN = 0x30, CB_MOVE_LOOK = 0x34,
     CB_OPEN_SCREEN = 0x39, CB_ABILITIES = 0x3e,
     CB_TAB_REMOVE = 0x43, CB_TAB_UPDATE = 0x44, CB_TELEPORT = 0x46,
     CB_REMOVE = 0x4b, CB_CLEAR_EFFECT = 0x4c, CB_HEAD = 0x51, CB_CHUNK_CENTER = 0x5c,
@@ -195,6 +195,7 @@ static unsigned bot_level(const Client *c)
 static Packet chunks[(VIEW_DISTANCE * 2 + 1) * (VIEW_DISTANCE * 2 + 1)];
 static uint32_t damage_player_attack;
 static unsigned live_players;
+static bool anticheat_enabled;
 static int survival_view_distance = VIEW_DISTANCE;
 static uint32_t next_entity_id;
 static volatile sig_atomic_t shutdown_requested;
@@ -615,7 +616,7 @@ static void anticheat_disconnect(Client *c, const char *message, uint64_t now)
 
 static void flag_violation(Client *c, const char *reason, unsigned weight, uint64_t now)
 {
-    if (c->closed || c->drain) return;
+    if (!anticheat_enabled || c->closed || c->drain) return;
     /* Count distinct incidents, not every packet in the same burst. */
     if (c->anticheat.violations && now - c->anticheat.violation_at < 180) return;
     if (c->anticheat.violations) {
@@ -1587,35 +1588,99 @@ static void command_node(Packet *p, const char *literal, unsigned first_child, u
     if (literal) string(p, literal);
 }
 
+enum { SOUND_HOSTILE = 5, SOUND_NEUTRAL = 6, SOUND_PLAYER = 7 };
+
+static void play_sound(double x, double y, double z, const char *name,
+                       unsigned category, float volume, float pitch, uint64_t now)
+{
+    Packet p;
+    p.len = 0;
+    u8(&p, CB_SOUND);
+    var(&p, 0); /* Inline sound holder. */
+    string(&p, name);
+    u8(&p, 0); /* Default audible range. */
+    var(&p, category);
+    be(&p, (uint32_t)(int)(x * 8), 4);
+    be(&p, (uint32_t)(int)(y * 8), 4);
+    be(&p, (uint32_t)(int)(z * 8), 4);
+    f32(&p, volume);
+    f32(&p, pitch);
+    be(&p, now, 8);
+    for (size_t i = 0; i < MAX_CLIENTS; ++i) {
+        Client *c = &clients[i];
+        if (playing(c) && fabs(c->x - x) <= 24 && fabs(c->y - y) <= 24 && fabs(c->z - z) <= 24)
+            send_packet(c, &p);
+    }
+}
+
+static void combat_sound(const Client *c, const char *name, uint64_t now)
+{
+    play_sound(c->x, c->y, c->z, name, SOUND_PLAYER, 1, 1, now);
+}
+
+static void send_velocity(Client *c, Velocity velocity, uint64_t now);
+
 #include "survival_game.h"
 
 static void send_commands(Client *c)
 {
-    static const char *const commands[] = {"score", "copy", "armor", "lvl"};
-    unsigned root_children = ARRAY_COUNT(commands);
-    unsigned level_children = ARRAY_COUNT(bot_difficulties) * 2;
+    static const char *const pvp_commands[] = {"score", "copy", "armor", "lvl", "anticheat"};
+    static const char *const survival_commands[] = {"spawn", "home", "sethome", "anticheat"};
+    const char *const *commands = survival_mode ? survival_commands : pvp_commands;
+    unsigned root_children = survival_mode ? ARRAY_COUNT(survival_commands) : ARRAY_COUNT(pvp_commands);
+    unsigned level_children = survival_mode ? 0 : ARRAY_COUNT(bot_difficulties) * 2;
+    unsigned first_level = 1 + root_children;
+    unsigned first_toggle = first_level + level_children;
     Packet p = {.data = {CB_COMMANDS}, .len = 1};
-    if (survival_mode) {
-        var(&p, 4);
-        command_node(&p, NULL, 1, 3);
-        command_node(&p, "spawn", 0, 0);
-        command_node(&p, "home", 0, 0);
-        command_node(&p, "sethome", 0, 0);
-        var(&p, 0);
-        send_packet(c, &p);
-        return;
-    }
-    var(&p, 1 + root_children + level_children);
+    var(&p, first_toggle + 2);
     command_node(&p, NULL, 1, root_children);
-    for (unsigned i = 0; i < root_children; ++i)
-        command_node(&p, commands[i], 1 + root_children, i + 1 == root_children ? level_children : 0);
-    for (size_t i = 0; i < ARRAY_COUNT(bot_difficulties); ++i) {
+    for (unsigned i = 0; i < root_children; ++i) {
+        const char *name = commands[i];
+        if (!strcmp(name, "anticheat")) command_node(&p, name, first_toggle, 2);
+        else command_node(&p, name, first_level, !strcmp(name, "lvl") ? level_children : 0);
+    }
+    for (unsigned i = 0; i < level_children / 2; ++i) {
         char number[] = {(char)('1' + i), '\0'};
         command_node(&p, bot_difficulties[i].name, 0, 0);
         command_node(&p, number, 0, 0);
     }
+    command_node(&p, "on", 0, 0);
+    command_node(&p, "off", 0, 0);
     var(&p, 0);
     send_packet(c, &p);
+}
+
+static void anticheat_command(Client *c, const char *choice)
+{
+    if (!*choice) {
+        message(c, anticheat_enabled ? "Anti-cheat is on. Use /anticheat off." :
+                                      "Anti-cheat is off. Use /anticheat on.", false);
+        return;
+    }
+    const char *admin = getenv("MC_ADMIN");
+    if (admin && *admin && strcasecmp(admin, c->name)) {
+        message(c, "Only the configured admin can change anti-cheat.", false);
+        return;
+    }
+    if (strcmp(choice, "on") && strcmp(choice, "off")) {
+        message(c, "Use /anticheat on or /anticheat off.", false);
+        return;
+    }
+    bool enabled = !strcmp(choice, "on");
+    if (anticheat_enabled != enabled) {
+        anticheat_enabled = enabled;
+        for (size_t i = 0; i < MAX_CLIENTS; ++i) {
+            Client *player = &clients[i];
+            if (!playing(player)) continue;
+            player->anticheat.violations = 0;
+            player->anticheat.aim_target = 0;
+            player->anticheat.air_samples = 0;
+            player->anticheat.aim = (AimEvidence){0};
+            player->anticheat.attacks = (RateLimit){0};
+        }
+    }
+    message(c, enabled ? "Anti-cheat enabled." : "Anti-cheat disabled.", false);
+    printf("[anticheat] %s set anti-cheat %s\n", c->name, enabled ? "on" : "off");
 }
 
 static void stop_training(void)
@@ -1747,7 +1812,7 @@ static bool validate_airtime(Client *c, double x, double y, double z, bool knock
     c->anticheat.jump_peak = fmax(c->anticheat.jump_peak, y - ARENA_FLOOR);
     if (knocked || now - c->anticheat.air_sample_at > 325)
         c->anticheat.air_samples = 0;
-    if (knocked) return true;
+    if (knocked || !anticheat_enabled) return true;
     if (!c->anticheat.air_samples) c->anticheat.airborne_since = now;
     if (!c->anticheat.air_samples || now - c->anticheat.air_sample_at >= 30) {
         ++c->anticheat.air_samples;
@@ -1804,7 +1869,7 @@ static void move_player(Client *c, uint32_t id, Reader *r, uint64_t now)
         double ceiling = ARENA_FLOOR + (knocked ? 3.0 : 1.6);
         if (fabs(x) > ARENA_EDGE || fabs(z) > ARENA_EDGE ||
             y < ARENA_FLOOR - 0.01 || y > ceiling ||
-            fabs(y - c->y) > 1.6 || distance > c->move_budget) {
+            (anticheat_enabled && (fabs(y - c->y) > 1.6 || distance > c->move_budget))) {
             if (!knocked && (distance > c->move_budget + 0.35 ||
                 fabs(y - c->y) > 1.85 || y > ceiling + 0.2 || y < ARENA_FLOOR - 0.3 ||
                 fabs(x) > ARENA_EDGE + 0.45 || fabs(z) > ARENA_EDGE + 0.45))
@@ -1818,7 +1883,7 @@ static void move_player(Client *c, uint32_t id, Reader *r, uint64_t now)
     }
     if (c->drain) return;
 
-    c->move_budget -= distance;
+    c->move_budget = fmax(0, c->move_budget - distance);
     if (position) {
         double elapsed = fmax(1, (double)(now - c->velocity_at) / TICK_MS);
         c->velocity = (Velocity){(x - c->x) / elapsed, (y - c->y) / elapsed,
@@ -1833,13 +1898,15 @@ static void move_player(Client *c, uint32_t id, Reader *r, uint64_t now)
     c->y = y;
     c->z = z;
     if (look) {
-        double turn_yaw = remainder((double)yaw - c->yaw, 360);
-        double turn_pitch = pitch - c->pitch;
-        double mean_pitch = (pitch + c->pitch) * 0.5 / DEGREES_PER_RADIAN;
-        double turn = hypot(turn_yaw * cos(mean_pitch), turn_pitch);
-        if (turn >= 1) {
-            c->anticheat.aim.turn_at = now;
-            c->anticheat.aim.turn_degrees = turn;
+        if (anticheat_enabled) {
+            double turn_yaw = remainder((double)yaw - c->yaw, 360);
+            double turn_pitch = pitch - c->pitch;
+            double mean_pitch = (pitch + c->pitch) * 0.5 / DEGREES_PER_RADIAN;
+            double turn = hypot(turn_yaw * cos(mean_pitch), turn_pitch);
+            if (turn >= 1) {
+                c->anticheat.aim.turn_at = now;
+                c->anticheat.aim.turn_degrees = turn;
+            }
         }
         c->yaw = fmodf(yaw, 360.0f);
         c->pitch = pitch;
@@ -1897,22 +1964,6 @@ static void send_velocity(Client *c, Velocity velocity, uint64_t now)
     Packet p = {.data = {CB_VELOCITY}, .len = 1};
     var(&p, c->id);
     write_velocity(&p, velocity);
-    broadcast(&p, NULL);
-}
-
-static void combat_sound(const Client *c, const char *name, uint64_t now)
-{
-    Packet p = {.data = {CB_SOUND}, .len = 1};
-    var(&p, 0); /* Inline sound holder. */
-    string(&p, name);
-    u8(&p, 0); /* Default audible range. */
-    var(&p, 7); /* Players sound category. */
-    be(&p, (uint32_t)(int)(c->x * 8), 4);
-    be(&p, (uint32_t)(int)(c->y * 8), 4);
-    be(&p, (uint32_t)(int)(c->z * 8), 4);
-    f32(&p, 1);
-    f32(&p, 1);
-    be(&p, now, 8);
     broadcast(&p, NULL);
 }
 
@@ -2362,7 +2413,7 @@ static void apply_player_attack(Client *c, Client *victim, AttackCheck check, ui
     if (c->using_shield || c->eating) return;
     if (c == training.opponent && victim == &training.player &&
         training.copy.mode == COPY_RECORDING) training.copy.actions |= COPY_ATTACK;
-    record_attack_aim(c, victim, check, now);
+    if (anticheat_enabled) record_attack_aim(c, victim, check, now);
     apply_attack(c, victim, now);
 }
 
@@ -2389,7 +2440,7 @@ static void check_pending_attack(Client *c, uint64_t now)
 
 static void validate_player_attack(Client *c, uint32_t id, uint64_t now)
 {
-    if (!take_token(&c->anticheat.attacks, now, 0.035, 32)) {
+    if (anticheat_enabled && !take_token(&c->anticheat.attacks, now, 0.035, 32)) {
         flag_violation(c, "attack packet rate", 2, now);
         return;
     }
@@ -2400,6 +2451,11 @@ static void validate_player_attack(Client *c, uint32_t id, uint64_t now)
     Client *victim = attack_target(c, id);
     if (!victim || !victim_ready(victim, now) || !victim_ready(c, now) ||
         c->using_shield || c->eating) return;
+    if (!anticheat_enabled) {
+        if (reach_squared(c, combat_pose(victim, now)) <= MELEE_REACH * MELEE_REACH)
+            apply_player_attack(c, victim, (AttackCheck){0}, now);
+        return;
+    }
 
     AttackCheck check = plausible_attack(c, victim, now);
     if (check.hit) {
@@ -2863,6 +2919,14 @@ static void handle_play(Client *c, uint32_t id, Reader *r, uint64_t now)
     case SB_COMMAND: {
         char command[32], text[80];
         if (!read_string(r, command, sizeof(command)) || !done(r)) break;
+        if (!strcmp(command, "anticheat")) {
+            anticheat_command(c, "");
+            break;
+        }
+        if (!strncmp(command, "anticheat ", 10)) {
+            anticheat_command(c, command + 10);
+            break;
+        }
         if (survival_mode) {
             if (!strcmp(command, "sethome")) {
                 if (!c->pending_teleport && c->grounded &&

@@ -709,15 +709,18 @@ static bool survival_solid(unsigned block)
 
 static bool survival_body_clear(double x, double y, double z, bool sneaking)
 {
+    int bottom = (int)floor(y + 0.015), top = (int)floor(y + (sneaking ? 1.48 : 1.78));
     for (int bx = (int)floor(x - 0.29); bx <= (int)floor(x + 0.29); ++bx)
-        for (int by = (int)floor(y + 0.015); by <= (int)floor(y + (sneaking ? 1.48 : 1.78)); ++by)
-            for (int bz = (int)floor(z - 0.29); bz <= (int)floor(z + 0.29); ++bz)
-                {
-                    unsigned block = survival_block(bx, by, bz);
-                    double height = block == S_BED_FOOT || block == S_BED_HEAD ? 0.5625 :
-                        block == S_FARMLAND ? 0.9375 : block == S_CHEST ? 0.875 : 1;
-                    if (survival_solid(block) && y + 0.015 < by + height) return false;
-                }
+        for (int bz = (int)floor(z - 0.29); bz <= (int)floor(z + 0.29); ++bz) {
+            int surface = surface_height(bx, bz);
+            for (int by = bottom; by <= top; ++by) {
+                unsigned block = survival_block_at(bx, by, bz, surface);
+                if (!survival_solid(block)) continue;
+                double height = block == S_BED_FOOT || block == S_BED_HEAD ? 0.5625 :
+                    block == S_FARMLAND ? 0.9375 : block == S_CHEST ? 0.875 : 1;
+                if (y + 0.015 < by + height) return false;
+            }
+        }
     return true;
 }
 
@@ -804,7 +807,7 @@ static bool survival_move(Client *c, double x, double y, double z, double distan
                           uint64_t now)
 {
     if (fabs(x) > SURVIVAL_LIMIT || fabs(z) > SURVIVAL_LIMIT || y < WORLD_MIN_Y ||
-        y > WORLD_MAX_Y || fabs(y - c->y) > 5.0 || distance > c->move_budget ||
+        y > WORLD_MAX_Y || (anticheat_enabled && (fabs(y - c->y) > 5.0 || distance > c->move_budget)) ||
         !survival_body_clear(x, y, z, c->sneaking)) {
         teleport(c, now);
         return false;
@@ -832,12 +835,12 @@ static bool survival_move(Client *c, double x, double y, double z, double distan
 enum { SURVIVAL_SHEEP = 108, SURVIVAL_ZOMBIE = 147 };
 
 typedef struct {
-    uint32_t id, viewers;
+    uint32_t id, viewers, attacker_id;
     unsigned type;
     int health;
     double x, y, z;
     float yaw;
-    uint64_t next_attack;
+    uint64_t next_attack, angry_until, next_sound, next_step_sound, unobserved_since;
 } SurvivalMob;
 
 static SurvivalMob survival_mobs[40];
@@ -856,35 +859,43 @@ static void remove_survival_mob(Client *viewer, uint32_t id)
     send_packet(viewer, &p);
 }
 
-static void show_survival_mob(Client *viewer, const SurvivalMob *mob, bool spawn)
+static void spawn_mob_packet(Client *viewer, const SurvivalMob *mob)
 {
     Packet p;
     p.len = 0;
-    u8(&p, spawn ? CB_SPAWN : CB_ENTITY_POSITION);
+    u8(&p, CB_SPAWN);
     var(&p, mob->id);
-    if (spawn) {
-        be(&p, UINT64_C(0x4000), 8);
-        be(&p, UINT64_C(0x8000000000000000) | mob->id, 8);
-        var(&p, mob->type);
-    }
+    be(&p, UINT64_C(0x4000), 8);
+    be(&p, UINT64_C(0x8000000000000000) | mob->id, 8);
+    var(&p, mob->type);
     f64(&p, mob->x);
     f64(&p, mob->y);
     f64(&p, mob->z);
-    if (spawn) {
-        u8(&p, 0);
-        u8(&p, 0);
-        u8(&p, packed_angle(mob->yaw));
-        u8(&p, packed_angle(mob->yaw));
-        var(&p, 0);
-    } else {
-        f64(&p, 0);
-        f64(&p, 0);
-        f64(&p, 0);
-        f32(&p, mob->yaw);
-        f32(&p, 0);
-        u8(&p, 1);
-    }
+    u8(&p, 0);
+    u8(&p, 0);
+    u8(&p, packed_angle(mob->yaw));
+    u8(&p, packed_angle(mob->yaw));
+    var(&p, 0);
     send_packet(viewer, &p);
+}
+
+static void mob_sound(const SurvivalMob *mob, const char *action, float volume, uint64_t now)
+{
+    bool hostile = mob->type == SURVIVAL_ZOMBIE;
+    char sound[64];
+    snprintf(sound, sizeof(sound), "minecraft:entity.%s.%s", hostile ? "zombie" : "sheep", action);
+    float pitch = 0.9f + (float)((now + mob->id * 31u) % 21) * 0.01f;
+    play_sound(mob->x, mob->y, mob->z, sound, hostile ? SOUND_HOSTILE : SOUND_NEUTRAL, volume, pitch, now);
+}
+
+static bool survival_attack_clear(double x, double y, double z, double dx, double dy, double dz)
+{
+    for (unsigned j = 1; j <= 8; ++j) {
+        double t = j / 8.0;
+        if (survival_solid(survival_block((int)floor(x + dx * t),
+            (int)floor(y + dy * t), (int)floor(z + dz * t)))) return false;
+    }
+    return true;
 }
 
 static void survival_mob_loot(const SurvivalMob *mob, unsigned item, unsigned count, uint64_t now)
@@ -900,22 +911,24 @@ static void survival_mob_loot(const SurvivalMob *mob, unsigned item, unsigned co
 
 static void attack_survival_mob(Client *c, uint32_t id, uint64_t now)
 {
-    if (c->pending_teleport || now < c->charge_at) return;
+    if (!id || c->pending_teleport || now < c->charge_at) return;
     for (size_t i = 0; i < ARRAY_COUNT(survival_mobs); ++i) {
         SurvivalMob *mob = &survival_mobs[i];
         if (mob->id != id || !(mob->viewers & (UINT32_C(1) << (c - clients)))) continue;
         double dx = mob->x - c->x, dy = mob->y + 0.9 - (c->y + 1.62), dz = mob->z - c->z;
         if (dx * dx + dy * dy + dz * dz > 10.24) return;
-        for (unsigned j = 1; j < 8; ++j) {
-            double t = j / 8.0;
-            if (survival_solid(survival_block((int)floor(c->x + dx * t),
-                (int)floor(c->y + 1.62 + dy * t), (int)floor(c->z + dz * t)))) return;
-        }
+        if (!survival_attack_clear(c->x, c->y + 1.62, c->z, dx, dy, dz)) return;
         unsigned weapon = c->survival.slots[36 + c->slot].item;
         int harm = weapon == I_IRON_SWORD ? 6 : weapon == I_STONE_SWORD ? 5 : weapon == I_WOOD_SWORD ? 4 : 2;
         c->charge_at = now + 600;
         mob->health -= harm;
+        combat_sound(c, "minecraft:entity.player.attack.strong", now);
+        if (mob->type == SURVIVAL_ZOMBIE) {
+            mob->attacker_id = c->id;
+            mob->angry_until = now + 15000;
+        }
         if (mob->health > 0) {
+            mob_sound(mob, "hurt", 1, now);
             Packet p = {.data = {CB_HURT}, .len = 1};
             var(&p, mob->id);
             f32(&p, 0);
@@ -923,6 +936,7 @@ static void attack_survival_mob(Client *c, uint32_t id, uint64_t now)
                 if ((mob->viewers >> j) & 1) send_packet(&clients[j], &p);
             return;
         }
+        mob_sound(mob, "death", 1, now);
         if (mob->type == SURVIVAL_SHEEP) {
             survival_mob_loot(mob, I_WOOL, 1, now);
             survival_mob_loot(mob, I_MUTTON, 2, now);
@@ -934,18 +948,90 @@ static void attack_survival_mob(Client *c, uint32_t id, uint64_t now)
     }
 }
 
-static Client *nearby_survival_player(double x, double z, double distance)
+static double mob_distance_squared(const SurvivalMob *mob, const Client *c)
+{
+    double dx = c->x - mob->x, dz = c->z - mob->z;
+    return dx * dx + dz * dz;
+}
+
+static bool mob_chunk_visible(const SurvivalMob *mob, const Client *c)
+{
+    int dx = floor_div((int)floor(mob->x), 16) - c->survival.chunk_x;
+    int dz = floor_div((int)floor(mob->z), 16) - c->survival.chunk_z;
+    return c->survival.chunks_sent && abs(dx) <= survival_view_distance && abs(dz) <= survival_view_distance &&
+           c->survival.chunk_state[chunk_window_index(dx, dz)] != CHUNK_WAITING;
+}
+
+static Client *survival_mob_target(const SurvivalMob *mob, uint64_t now)
 {
     Client *nearest = NULL;
+    double closest = 72 * 72;
     for (size_t i = 0; i < MAX_CLIENTS; ++i) {
         Client *c = &clients[i];
         if (!playing(c) || c->pending_teleport) continue;
-        double d = hypot(c->x - x, c->z - z);
-        if (d >= distance) continue;
-        nearest = c;
-        distance = d;
+        double distance = mob_distance_squared(mob, c);
+        if (c->id == mob->attacker_id && now < mob->angry_until &&
+            distance < 44 * 44 && fabs(c->y - mob->y) <= 6) return c;
+        if (distance < closest) {
+            nearest = c;
+            closest = distance;
+        }
     }
     return nearest;
+}
+
+static bool mob_has_floor(double x, int y, double z)
+{
+    for (int bx = (int)floor(x - 0.25); bx <= (int)floor(x + 0.25); ++bx)
+        for (int bz = (int)floor(z - 0.25); bz <= (int)floor(z + 0.25); ++bz)
+            if (survival_solid(survival_block(bx, y - 1, bz))) return true;
+    return false;
+}
+
+static void walk_survival_mob(SurvivalMob *mob, bool pursuing)
+{
+    static const int turns[] = {0, -40, 40, -80, 80};
+    static const int heights[] = {0, 1, -1};
+    double step = pursuing ? 0.245 : 0.10;
+    for (size_t i = 0; i < (pursuing ? ARRAY_COUNT(turns) : 1); ++i) {
+        double yaw = (mob->yaw + turns[i]) / DEGREES_PER_RADIAN;
+        double x = mob->x - sin(yaw) * step, z = mob->z + cos(yaw) * step;
+        if (fabs(x) > SURVIVAL_LIMIT || fabs(z) > SURVIVAL_LIMIT) continue;
+        for (size_t j = 0; j < ARRAY_COUNT(heights); ++j) {
+            int y = (int)mob->y + heights[j];
+            if (y <= WORLD_MIN_Y || y >= WORLD_MAX_Y ||
+                !mob_has_floor(x, y, z) || !survival_body_clear(x, y, z, false)) continue;
+            mob->x = x;
+            mob->y = y;
+            mob->z = z;
+            return;
+        }
+    }
+}
+
+static void survival_zombie_hit(SurvivalMob *mob, Client *target, uint64_t now)
+{
+    if (now < mob->next_attack || now < target->hurt_until) return;
+    double dx = target->x - mob->x, dz = target->z - mob->z;
+    unsigned armor = 0;
+    for (unsigned slot = 5; slot <= 8; ++slot) armor += target->survival.slots[slot].count != 0;
+    float damage = 3 - 0.45f * armor;
+    mob->next_attack = now + 1000;
+    target->hurt_until = now + HURT_WINDOW_MS;
+    bool dead = target->health <= damage;
+    combat_sound(target, dead ? "minecraft:entity.player.death" : "minecraft:entity.player.hurt", now);
+    if (dead) {
+        survival_death(target, now);
+        return;
+    }
+    set_health(target, target->health - damage);
+    Packet p = {.data = {CB_HURT}, .len = 1};
+    var(&p, target->id);
+    f32(&p, (float)(atan2(-dz, -dx) * DEGREES_PER_RADIAN - target->yaw));
+    send_packet(target, &p);
+    double distance = hypot(dx, dz);
+    if (distance > 0.001) send_velocity(target,
+        (Velocity){0.27 * dx / distance, target->grounded ? 0.23 : 0, 0.27 * dz / distance}, now);
 }
 
 static void spawn_survival_mob(uint64_t now, bool night)
@@ -976,62 +1062,89 @@ static void spawn_survival_mob(uint64_t now, bool night)
     if ((ground != S_GRASS && (!night || (ground != S_SNOW && ground != S_SAND))) ||
         fabs(c->y - y) > 16 || !survival_body_clear(x + 0.5, y, z + 0.5, false)) return;
     *slot = (SurvivalMob){.id = ++next_entity_id, .type = type, .health = night ? 20 : 8,
-                          .x = x + 0.5, .y = y, .z = z + 0.5, .yaw = (float)(h % 360)};
+                          .x = x + 0.5, .y = y, .z = z + 0.5, .yaw = (float)(h % 360),
+                          .next_sound = now + 400 + h % 1800};
 }
 
 static void tick_survival_mobs(uint64_t now)
 {
-    static uint64_t next_move, next_spawn;
-    if (now < next_move) return;
-    next_move = now + 150;
+    static uint64_t next_spawn;
+    static unsigned slice;
     uint64_t phase = ((now - world_started_at) / TICK_MS + 1000 + world_day_offset) % 24000;
-    bool night = phase >= 12542;
     if (live_players && now >= next_spawn) {
-        spawn_survival_mob(now, night);
+        spawn_survival_mob(now, phase >= 12542);
         next_spawn = now + 3000;
     }
-    for (size_t i = 0; i < ARRAY_COUNT(survival_mobs); ++i) {
+    const size_t start = slice++ & 1;
+    for (size_t i = start; i < ARRAY_COUNT(survival_mobs); i += 2) {
         SurvivalMob *mob = &survival_mobs[i];
         if (!mob->id) continue;
-        Client *target = nearby_survival_player(mob->x, mob->z, 48);
-        bool hostile = mob->type == SURVIVAL_ZOMBIE;
-        bool keep = target && (!hostile || night);
-        if (keep) {
+        Client *target = survival_mob_target(mob, now);
+        if (target) mob->unobserved_since = 0;
+        else if (!mob->unobserved_since) mob->unobserved_since = now;
+        bool keep = !mob->unobserved_since || now - mob->unobserved_since < 30000;
+        SurvivalMob previous = *mob;
+        if (target) {
+            bool hostile = mob->type == SURVIVAL_ZOMBIE;
             double dx = target->x - mob->x, dz = target->z - mob->z;
-            double distance = hypot(dx, dz);
-            bool pursue = hostile && distance < 22 && fabs(target->y - mob->y) < 5;
-            if (pursue) mob->yaw = (float)(atan2(-dx, dz) * DEGREES_PER_RADIAN);
-            else mob->yaw += (float)((int)(world_hash((int)mob->id, (int)(now / 1200), 137) % 81) - 40) / 6.0f;
-            double radians = mob->yaw / DEGREES_PER_RADIAN;
-            if (pursue && distance < 1.35 && fabs(target->y - mob->y) < 1 && now >= mob->next_attack) {
-                unsigned armor = 0;
-                for (unsigned slot = 5; slot <= 8; ++slot) armor += target->survival.slots[slot].count != 0;
-                float damage = 3 - 0.45f * armor;
-                mob->next_attack = now + 1250;
-                if (target->health <= damage) survival_death(target, now);
-                else set_health(target, target->health - damage);
-            } else if (!pursue || distance >= 1.35) {
-                double step = pursue ? 0.32 : 0.12;
-                double x = mob->x - sin(radians) * step, z = mob->z + cos(radians) * step;
-                int bx = (int)floor(x), bz = (int)floor(z);
-                for (int d = 1; d >= -1; --d) {
-                    double y = mob->y + d;
-                    if (!survival_solid(survival_block(bx, (int)y - 1, bz)) ||
-                        !survival_body_clear(x, y, z, false)) continue;
-                    mob->x = x; mob->y = y; mob->z = z;
-                    break;
-                }
+            double distance = dx * dx + dz * dz;
+            bool angry = target->id == mob->attacker_id && now < mob->angry_until;
+            double reach = angry ? 44 : 26;
+            bool pursuing = hostile && distance < reach * reach && fabs(target->y - mob->y) < 6;
+            if (pursuing) mob->yaw = (float)(atan2(-dx, dz) * DEGREES_PER_RADIAN);
+            else if (now >= mob->next_step_sound)
+                mob->yaw = remainderf(mob->yaw + (float)((int)(world_hash((int)mob->id, (int)(now / 1000), 137) % 81) - 40), 360);
+            if (pursuing && distance < 2.25 && fabs(target->y - mob->y) < 1 && mob_chunk_visible(mob, target) &&
+                survival_attack_clear(mob->x, mob->y + 1.25, mob->z, dx, target->y - mob->y + 0.05, dz))
+                survival_zombie_hit(mob, target, now);
+            else walk_survival_mob(mob, pursuing);
+
+            if (now >= mob->next_sound) {
+                mob_sound(mob, "ambient", hostile ? 0.65f : 0.8f, now);
+                mob->next_sound = now + 4800 + world_hash((int)mob->id, 917, (int)(now / 1000)) % 4500;
             }
+            if (now >= mob->next_step_sound && (mob->x != previous.x || mob->z != previous.z)) {
+                mob_sound(mob, "step", 0.15f, now);
+                mob->next_step_sound = now + (pursuing ? 430 : 610);
+            }
+        }
+
+        uint8_t yaw = packed_angle(mob->yaw);
+        bool turned = yaw != packed_angle(previous.yaw);
+        bool moved = mob->x != previous.x || mob->y != previous.y || mob->z != previous.z;
+        Packet motion;
+        if (turned || moved) {
+            motion.len = 0;
+            u8(&motion, CB_MOVE_LOOK);
+            var(&motion, mob->id);
+            be(&motion, (uint16_t)((int64_t)floor(mob->x * 4096) - (int64_t)floor(previous.x * 4096)), 2);
+            be(&motion, (uint16_t)((int64_t)floor(mob->y * 4096) - (int64_t)floor(previous.y * 4096)), 2);
+            be(&motion, (uint16_t)((int64_t)floor(mob->z * 4096) - (int64_t)floor(previous.z * 4096)), 2);
+            u8(&motion, yaw);
+            u8(&motion, 0);
+            u8(&motion, 1);
         }
         for (size_t j = 0; j < MAX_CLIENTS; ++j) {
             Client *viewer = &clients[j];
             uint32_t bit = UINT32_C(1) << j;
+            bool seen = (mob->viewers & bit) != 0;
             if (!playing(viewer)) { mob->viewers &= ~bit; continue; }
-            bool show = keep && hypot(viewer->x - mob->x, viewer->z - mob->z) < 32;
-            if (show) {
-                show_survival_mob(viewer, mob, !(mob->viewers & bit));
+            double range = seen ? 56 : 46;
+            bool show = keep && mob_distance_squared(mob, viewer) < range * range && mob_chunk_visible(mob, viewer);
+            if (show && !seen) {
+                spawn_mob_packet(viewer, mob);
                 mob->viewers |= bit;
-            } else if (mob->viewers & bit) {
+            } else if (show && (turned || moved)) {
+                send_packet(viewer, &motion);
+                if (turned) {
+                    Packet head;
+                    head.len = 0;
+                    u8(&head, CB_HEAD);
+                    var(&head, mob->id);
+                    u8(&head, yaw);
+                    send_packet(viewer, &head);
+                }
+            } else if (!show && seen) {
                 remove_survival_mob(viewer, mob->id);
                 mob->viewers &= ~bit;
             }

@@ -92,7 +92,7 @@ static void tick_survival_fluids(uint64_t now)
         fluid_recover_left = world_edit_capacity;
     }
     if (now < next_tick || (!fluid_count && !fluid_recover_left)) return;
-    next_tick = now + 100;
+    next_tick = now + 75;
     unsigned previous = active_dimension;
     for (unsigned i = 0; i < 96 && fluid_recover_left && fluid_count < ARRAY_COUNT(fluid_queue) / 2; ++i) {
         WorldEdit edit = world_edits[fluid_recover_cursor++ % world_edit_capacity];
@@ -102,8 +102,9 @@ static void tick_survival_fluids(uint64_t now)
             enqueue_fluid_neighbors(edit.x, edit.y, edit.z);
         }
     }
-    uint64_t deadline = monotonic_ns() + 1500000;
-    for (unsigned i = 0; i < 16 && fluid_count && monotonic_ns() < deadline; ++i) {
+    uint64_t deadline = monotonic_ns() + 2200000;
+    unsigned pending = fluid_count < 64 ? fluid_count : 64;
+    for (unsigned i = 0; i < pending && monotonic_ns() < deadline; ++i) {
         FluidPosition p = fluid_queue[fluid_head];
         fluid_head = (fluid_head + 1) % ARRAY_COUNT(fluid_queue);
         --fluid_count;

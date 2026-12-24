@@ -540,6 +540,8 @@ static void survival_spawn(Client *c)
 {
     c->x = 0.5;
     c->z = 0.5;
+    c->yaw = -90 + 90 * (int)spawn_mountain_direction;
+    c->pitch = -24;
     int y = surface_height(0, 0) + 1;
     while (y + 1 < WORLD_MAX_Y &&
            (survival_solid(survival_block(0, y, 0)) || survival_solid(survival_block(0, y + 1, 0)))) ++y;
@@ -777,23 +779,27 @@ static BlockBounds survival_block_bounds(unsigned block)
     return box;
 }
 
-static bool survival_body_clear(double x, double y, double z, bool sneaking)
+static bool survival_volume_clear(double x, double y, double z, double radius, double height)
 {
-    int bottom = (int)floor(y + 0.015), top = (int)floor(y + (sneaking ? 1.48 : 1.78));
-    for (int bx = (int)floor(x - 0.29); bx <= (int)floor(x + 0.29); ++bx)
-        for (int bz = (int)floor(z - 0.29); bz <= (int)floor(z + 0.29); ++bz) {
+    int bottom = (int)floor(y + 0.001), top = (int)floor(y + height);
+    for (int bx = (int)floor(x - radius); bx <= (int)floor(x + radius); ++bx)
+        for (int bz = (int)floor(z - radius); bz <= (int)floor(z + radius); ++bz) {
             int surface = surface_height(bx, bz);
             for (int by = bottom; by <= top; ++by) {
                 unsigned block = survival_block_at(bx, by, bz, surface);
                 if (!survival_solid(block)) continue;
                 BlockBounds box = survival_block_bounds(block);
-                if (x + .29 > bx + box.min_x && x - .29 < bx + box.max_x &&
-                    z + .29 > bz + box.min_z && z - .29 < bz + box.max_z &&
-                    y + (sneaking ? 1.48 : 1.78) >= by + box.min_y &&
-                    y + .015 < by + box.max_y) return false;
+                if (x + radius > bx + box.min_x && x - radius < bx + box.max_x &&
+                    z + radius > bz + box.min_z && z - radius < bz + box.max_z &&
+                    y + height > by + box.min_y && y + .001 < by + box.max_y) return false;
             }
         }
     return true;
+}
+
+static bool survival_body_clear(double x, double y, double z, bool sneaking)
+{
+    return survival_volume_clear(x, y + .014, z, .29, sneaking ? 1.466 : 1.766);
 }
 
 static void set_survival_home(Client *c)
@@ -865,6 +871,7 @@ static void load_survival_player(Client *c)
     c->survival.food = food;
     if (y >= world_min_y() && y <= world_max_y() && survival_body_clear(x, y, z, false)) {
         c->x = x; c->y = y; c->z = z; c->survival.fall_top = y;
+        if (c->dimension || x*x + z*z > 16*16) { c->yaw = 0; c->pitch = 0; }
     } else if (c->dimension) {
         c->x = .5; c->y = 65; c->z = 1.5;
         c->survival.fall_top = c->y;
@@ -874,12 +881,41 @@ static void load_survival_player(Client *c)
 
 static void survival_change_dimension(Client *c, unsigned target, bool portal, uint64_t now);
 
+static void sync_survival_air(Client *c)
+{
+    Packet p = {.data = {CB_METADATA}, .len = 1};
+    var(&p, c->id);
+    u8(&p, 1); /* Air supply, VarInt. */
+    var(&p, 1);
+    var(&p, 300 - (c->survival.air_used < 300 ? c->survival.air_used : 300));
+    u8(&p, 255);
+    send_packet(c, &p);
+}
+
+static bool survival_in_water(double x, double y, double z)
+{
+    int bx = (int)floor(x), by = (int)floor(y), bz = (int)floor(z);
+    unsigned state = survival_block(bx, by, bz);
+    if (!water_state(state)) return false;
+    if (water_state(survival_block(bx, by + 1, bz))) return true;
+    unsigned level = state - S_WATER;
+    double height = level >= 8 ? 8.0 / 9 : (8.0 - level) / 9;
+    return y - by < height;
+}
+
+static double survival_eye_height(const Client *c)
+{
+    return c->swimming ? .4 : c->sneaking ? 1.27 : 1.62;
+}
+
 static void survival_death(Client *c, uint64_t now)
 {
     close_survival_menu(c, true);
     c->survival.digging = false;
     c->survival.food = 20;
     c->survival.exertion = 0;
+    if (c->survival.air_used) { c->survival.air_used = 0; sync_survival_air(c); }
+    if (c->swimming) { c->swimming = false; pose_packet(c, NULL); }
     if (c->dimension != DIM_OVERWORLD) {
         set_health(c, 20);
         survival_change_dimension(c, DIM_OVERWORLD, false, now);
@@ -905,13 +941,16 @@ static bool survival_move(Client *c, double x, double y, double z, double distan
         return false;
     }
     if (fabs(x) > SURVIVAL_LIMIT || fabs(z) > SURVIVAL_LIMIT || y < world_min_y() ||
-        y > world_max_y() || (anticheat_enabled && (fabs(y - c->y) > 5.0 || distance > c->move_budget)) ||
-        !survival_body_clear(x, y, z, c->sneaking)) {
+        y > world_max_y() || (anticheat_enabled && (fabs(y - c->y) > 5.0 || distance > c->move_budget))) {
         teleport(c, now);
         return false;
     }
+    bool swimming = c->sprinting && survival_in_water(x, y + .35, z);
+    bool clear = swimming ? survival_volume_clear(x, y, z, .29, .6) :
+                            survival_body_clear(x, y, z, c->sneaking);
+    if (!clear) { teleport(c, now); return false; }
     if (distance >= 0.12) c->survival.exertion += c->sprinting ? 2 : 1;
-    if (water_state(survival_block((int)floor(x), (int)floor(y + 0.05), (int)floor(z)))) {
+    if (survival_in_water(x, y + 0.05, z)) {
         c->survival.fall_top = y;
         return true;
     }
@@ -979,6 +1018,8 @@ typedef struct {
     unsigned type, dimension;
     int health;
     double x, y, z;
+    Velocity motion;
+    bool recoiling;
     float yaw;
     uint64_t next_attack, angry_until, next_sound, next_step_sound, unobserved_since;
     unsigned trade_uses[6];
@@ -1096,6 +1137,43 @@ static void survival_mob_loot(const SurvivalMob *mob, unsigned item, unsigned co
         }
 }
 
+static bool survival_mob_clear(const SurvivalMob *mob, double x, double y, double z)
+{
+    const SurvivalEnemy *enemy = survival_enemy(mob->type);
+    double radius = .30, height = enemy ? enemy->height : 1.8;
+    switch (mob->type) {
+    case SURVIVAL_GHAST: radius = 1.99; break;
+    case SURVIVAL_SPIDER: radius = .69; break;
+    case SURVIVAL_MAGMA_CUBE: case SURVIVAL_SHULKER: radius = .50; break;
+    case SURVIVAL_SHEEP: case SURVIVAL_COW: radius = .44; height = mob->type == SURVIVAL_COW ? 1.4 : 1.3; break;
+    case SURVIVAL_PIG: radius = .44; height = .9; break;
+    case SURVIVAL_CHICKEN: radius = .19; height = .7; break;
+    default: break;
+    }
+    return fabs(x) <= SURVIVAL_LIMIT && fabs(z) <= SURVIVAL_LIMIT &&
+           y < world_max_y() + 1 && survival_volume_clear(x, y, z, radius, height);
+}
+
+static void knockback_survival_mob(SurvivalMob *mob, Client *attacker, double dx, double dz)
+{
+    if (mob->type == SURVIVAL_SHULKER) return;
+    double yaw = attacker->yaw / DEGREES_PER_RADIAN;
+    double facing_x = -sin(yaw), facing_z = cos(yaw);
+    if (hypot(dx, dz) < 0.0001) { dx = facing_x; dz = facing_z; }
+    bool grounded = !survival_mob_clear(mob, mob->x, mob->y - .03, mob->z);
+    mob->motion = take_knockback(mob->motion, grounded, .4, dx, dz);
+    if (attacker->sprinting) {
+        if (dx * facing_x + dz * facing_z <= 0) { facing_x = dx; facing_z = dz; }
+        mob->motion = take_knockback(mob->motion, grounded, .5, facing_x, facing_z);
+    }
+    mob->recoiling = true;
+    Packet p = {.data = {CB_VELOCITY}, .len = 1};
+    var(&p, mob->id);
+    write_velocity(&p, mob->motion);
+    for (size_t i = 0; i < MAX_CLIENTS; ++i)
+        if ((mob->viewers >> i) & 1) send_packet(&clients[i], &p);
+}
+
 static void attack_survival_mob(Client *c, uint32_t id, uint64_t now)
 {
     if (!id || c->pending_teleport || now < c->charge_at) return;
@@ -1118,10 +1196,11 @@ static void attack_survival_mob(Client *c, uint32_t id, uint64_t now)
             mob->angry_until = now + 15000;
         }
         if (mob->health > 0) {
+            knockback_survival_mob(mob, c, dx, dz);
             mob_sound(mob, "hurt", 1, now);
             Packet p = {.data = {CB_HURT}, .len = 1};
             var(&p, mob->id);
-            f32(&p, 0);
+            f32(&p, (float)(atan2(-dz, -dx) * DEGREES_PER_RADIAN - mob->yaw));
             for (size_t j = 0; j < MAX_CLIENTS; ++j)
                 if ((mob->viewers >> j) & 1) send_packet(&clients[j], &p);
             return;
@@ -1175,37 +1254,65 @@ static Client *survival_mob_target(const SurvivalMob *mob, uint64_t now)
     return nearest;
 }
 
-static bool mob_has_floor(double x, int y, double z)
-{
-    for (int bx = (int)floor(x - 0.25); bx <= (int)floor(x + 0.25); ++bx)
-        for (int bz = (int)floor(z - 0.25); bz <= (int)floor(z + 0.25); ++bz)
-            if (survival_solid(survival_block(bx, y - 1, bz))) return true;
-    return false;
-}
-
 static void walk_survival_mob(SurvivalMob *mob, bool pursuing)
 {
     static const int turns[] = {0, -40, 40, -80, 80};
-    static const int heights[] = {0, 1, -1};
+    static const double heights[] = {0, .5, 1, -.5, -1};
     double step = pursuing ? 0.245 : 0.10;
     for (size_t i = 0; i < (pursuing ? ARRAY_COUNT(turns) : 1); ++i) {
         double yaw = (mob->yaw + turns[i]) / DEGREES_PER_RADIAN;
         double x = mob->x - sin(yaw) * step, z = mob->z + cos(yaw) * step;
-        if (fabs(x) > SURVIVAL_LIMIT || fabs(z) > SURVIVAL_LIMIT) continue;
         for (size_t j = 0; j < ARRAY_COUNT(heights); ++j) {
-            int y = (int)mob->y + heights[j];
+            double y = mob->y + heights[j];
             if (y <= world_min_y() || y >= world_max_y() ||
-                !mob_has_floor(x, y, z) || !survival_body_clear(x, y, z, false) ||
-                lava_state(survival_block((int)floor(x), y, (int)floor(z)))) continue;
-            const SurvivalEnemy *enemy = survival_enemy(mob->type);
-            if (enemy && enemy->height > 2 &&
-                survival_solid(survival_block((int)floor(x), y + 2, (int)floor(z)))) continue;
+                survival_mob_clear(mob, x, y - .04, z) || !survival_mob_clear(mob, x, y, z) ||
+                lava_state(survival_block((int)floor(x), (int)floor(y), (int)floor(z)))) continue;
             mob->x = x;
             mob->y = y;
             mob->z = z;
             return;
         }
     }
+}
+
+static bool move_mob_axis(SurvivalMob *mob, unsigned axis, double delta)
+{
+    if (fabs(delta) < 0.00001) return true;
+    double *coordinate = axis == 0 ? &mob->x : axis == 1 ? &mob->y : &mob->z;
+    double start = *coordinate;
+    *coordinate = start + delta;
+    if (survival_mob_clear(mob, mob->x, mob->y, mob->z)) return true;
+    double low = 0, high = 1;
+    for (unsigned i = 0; i < 8; ++i) {
+        double middle = (low + high) / 2;
+        *coordinate = start + delta * middle;
+        if (survival_mob_clear(mob, mob->x, mob->y, mob->z)) low = middle;
+        else high = middle;
+    }
+    *coordinate = start + delta * low;
+    return false;
+}
+
+static bool tick_mob_knockback(SurvivalMob *mob)
+{
+    Velocity *v = &mob->motion;
+    if (!move_mob_axis(mob, 1, v->y)) v->y = 0;
+    if (!move_mob_axis(mob, 0, v->x)) v->x = 0;
+    if (!move_mob_axis(mob, 2, v->z)) v->z = 0;
+    bool floating = mob->type == SURVIVAL_GHAST;
+    bool grounded = !survival_mob_clear(mob, mob->x, mob->y - .03, mob->z);
+    bool in_water = survival_in_water(mob->x, mob->y + .15, mob->z);
+    double drag = in_water ? .80 : grounded ? .546 : .91;
+    v->x *= drag;
+    v->z *= drag;
+    if (floating) v->y *= .8;
+    else if (in_water) v->y = v->y * .8 - .02;
+    else v->y = (v->y - .08) * .98;
+    if ((grounded || floating || in_water) && hypot(v->x, v->z) < .035 && fabs(v->y) < .15) {
+        mob->motion = (Velocity){0};
+        mob->recoiling = false;
+    }
+    return grounded;
 }
 
 static void survival_enemy_hit(Client *target, double x, double z, float damage, uint64_t now)
@@ -1381,10 +1488,7 @@ static void spawn_survival_mob(uint64_t now, bool night)
         (!night || (ground != S_SNOW && ground != S_SAND))) || fabs(c->y - y) > 24 ||
         lava_state(survival_block(x, y, z))) return;
     if (type == SURVIVAL_GHAST) y += 5;
-    if (!survival_body_clear(x + .5, y, z + .5, false)) return;
-    if (enemy && enemy->height > 2)
-        for (int dy = 2; dy < (int)ceil(enemy->height); ++dy)
-            if (survival_solid(survival_block(x, y + dy, z))) return;
+    if (!survival_mob_clear(&(SurvivalMob){.type = type}, x + .5, y, z + .5)) return;
     *slot = (SurvivalMob){.id = ++next_entity_id, .type = type, .dimension = active_dimension,
                           .health = enemy ? (int)enemy->health : (int)survival_animals[animal].health,
                           .x = x + 0.5, .y = y, .z = z + 0.5, .yaw = (float)(h % 360),
@@ -1402,17 +1506,19 @@ static void tick_survival_mobs(uint64_t now)
         next_spawn = now + 3000;
     }
     const size_t start = slice++ & 1;
-    for (size_t i = start; i < ARRAY_COUNT(survival_mobs); i += 2) {
+    for (size_t i = 0; i < ARRAY_COUNT(survival_mobs); ++i) {
         SurvivalMob *mob = &survival_mobs[i];
-        if (!mob->id) continue;
+        if (!mob->id || (!mob->recoiling && (i & 1) != start)) continue;
         active_dimension = mob->dimension;
         Client *target = survival_mob_target(mob, now);
         if (target) mob->unobserved_since = 0;
         else if (!mob->unobserved_since) mob->unobserved_since = now;
         bool keep = !mob->unobserved_since || now - mob->unobserved_since < 30000;
         SurvivalMob previous = *mob;
+        bool on_ground = !mob->recoiling || tick_mob_knockback(mob);
+        if (mob->y < world_min_y() - 2) keep = false;
         if (mob->type == SURVIVAL_VILLAGER) restock_village_merchant(mob, now);
-        if (target) {
+        if (target && keep && !previous.recoiling) {
             const SurvivalEnemy *enemy = survival_enemy(mob->type);
             double dx = target->x - mob->x, dz = target->z - mob->z;
             double distance = dx * dx + dz * dz;
@@ -1465,7 +1571,7 @@ static void tick_survival_mobs(uint64_t now)
             be(&motion, (uint16_t)((int64_t)floor(mob->z * 4096) - (int64_t)floor(previous.z * 4096)), 2);
             u8(&motion, yaw);
             u8(&motion, 0);
-            u8(&motion, 1);
+            u8(&motion, on_ground);
         }
         for (size_t j = 0; j < MAX_CLIENTS; ++j) {
             Client *viewer = &clients[j];
@@ -1529,7 +1635,7 @@ static void tick_survival_sleep(uint64_t now)
 
 static bool survival_can_reach(const Client *c, int x, int y, int z)
 {
-    double dx = x + 0.5 - c->x, dy = y + 0.5 - (c->y + 1.62), dz = z + 0.5 - c->z;
+    double dx = x + 0.5 - c->x, dy = y + 0.5 - (c->y + survival_eye_height(c)), dz = z + 0.5 - c->z;
     return !c->pending_teleport && world_coordinates(x, y, z) && dx * dx + dy * dy + dz * dz <= 5.25 * 5.25;
 }
 
@@ -1557,9 +1663,39 @@ static unsigned survival_nutrition(unsigned item)
 static void survival_block_packet(Client *viewer, int x, int y, int z, unsigned state);
 #include "survival_portals.h"
 
+static bool tick_survival_air(Client *c, uint64_t now)
+{
+    if (c->pending_teleport) return false;
+    bool swimming = c->sprinting && survival_in_water(c->x, c->y + .35, c->z);
+    if (c->swimming != swimming) {
+        c->swimming = swimming;
+        pose_packet(c, NULL);
+    }
+    unsigned previous = c->survival.air_used;
+    bool submerged = survival_in_water(c->x, c->y + survival_eye_height(c), c->z);
+    if (submerged) {
+        ++c->survival.air_used;
+        if (c->survival.air_used >= 320) {
+            c->survival.air_used = 300;
+            if (c->health <= 2) {
+                survival_death(c, now);
+                return true;
+            }
+            set_health(c, c->health - 2);
+            combat_sound(c, "minecraft:entity.player.hurt_drown", now);
+        }
+    } else if (previous) {
+        unsigned used = previous < 300 ? previous : 300;
+        c->survival.air_used = used > 4 ? used - 4 : 0;
+    }
+    if (previous != c->survival.air_used && (c->survival.air_used == 0 ||
+        c->survival.air_used / 5 != previous / 5)) sync_survival_air(c);
+    return false;
+}
+
 static void survival_tick(Client *c, uint64_t now)
 {
-    if (tick_survival_portals(c, now)) return;
+    if (tick_survival_portals(c, now) || tick_survival_air(c, now)) return;
     send_chunks(c);
     if (c->survival.merchant_id && !trade_merchant(c)) close_survival_menu(c, true);
     const WorldContainer *container = c->survival.container;
@@ -1611,71 +1747,123 @@ static void survival_tick(Client *c, uint64_t now)
 
 static void survival_block_packet(Client *viewer, int x, int y, int z, unsigned state);
 
-/* A bucket uses the player's look direction even when the client sends Use Item. */
-static void survival_use_bucket(Client *c, SurvivalStack *held, uint64_t now)
+static const int block_face_normal[6][3] = {{0,-1,0},{0,1,0},{0,0,-1},{0,0,1},{-1,0,0},{1,0,0}};
+
+static bool bucket_item(unsigned item)
 {
-    if (c->pending_teleport || now < c->survival.next_edit) return;
-    unsigned fluid = held->item == I_LAVA_BUCKET ? S_LAVA : S_WATER;
-    if (active_dimension == DIM_NETHER && held->item == I_WATER_BUCKET) {
-        c->survival.next_edit = now + 450;
-        *held = (SurvivalStack){I_BUCKET, 1};
-        play_sound(c->x, c->y, c->z, "minecraft:block.fire.extinguish", 4, 1, 1, now);
-        inventory(c);
-        equipment(NULL, c);
-        return;
-    }
-    double yaw = c->yaw / DEGREES_PER_RADIAN, pitch = c->pitch / DEGREES_PER_RADIAN;
-    double eye = c->y + (c->sneaking ? 1.27 : 1.62);
-    double dx = -sin(yaw) * cos(pitch), dy = -sin(pitch), dz = cos(yaw) * cos(pitch);
-    int last_x = (int)floor(c->x), last_y = (int)floor(eye), last_z = (int)floor(c->z);
-    bool changed = false;
-    for (unsigned step = 1; step <= 40; ++step) {
-        double distance = step * 0.125;
-        int x = (int)floor(c->x + dx * distance), y = (int)floor(eye + dy * distance);
-        int z = (int)floor(c->z + dz * distance);
-        if (!world_coordinates(x, y, z)) return;
-        if (x == last_x && y == last_y && z == last_z) continue;
-        unsigned block = survival_block(x, y, z);
-        if (held->item == I_BUCKET && (block == S_WATER || block == S_LAVA)) {
-            SurvivalStack slots[SURVIVAL_SLOTS];
-            memcpy(slots, c->survival.slots, sizeof(slots));
-            SurvivalStack *selected = &slots[36 + c->slot];
-            unsigned filled = block == S_LAVA ? I_LAVA_BUCKET : I_WATER_BUCKET;
-            decrease_stack(selected, 1);
-            if (!selected->count) *selected = (SurvivalStack){(uint16_t)filled, 1};
-            else if (!add_survival_item(slots, filled, 1)) return;
-            if (!store_world_edit(x, y, z, 0, true)) return;
-            memcpy(c->survival.slots, slots, sizeof(slots));
-            survival_block_packet(NULL, x, y, z, 0);
-            play_sound(x, y, z, block == S_LAVA ? "minecraft:item.bucket.fill_lava" : "minecraft:item.bucket.fill", 4, 1, 1, now);
-            changed = true;
-            break;
+    return item == I_BUCKET || item == I_WATER_BUCKET || item == I_LAVA_BUCKET;
+}
+
+static bool fluid_replaceable(unsigned block);
+
+static void survival_bucket_at(Client *c, SurvivalStack *held, int x, int y, int z, uint64_t now)
+{
+    if (c->pending_teleport || now < c->survival.next_edit || !world_coordinates(x, y, z)) return;
+    const char *sound;
+    unsigned state = survival_block(x, y, z), next;
+    if (held->item == I_BUCKET) {
+        if (state != S_WATER && state != S_LAVA) return;
+        SurvivalStack slots[SURVIVAL_SLOTS];
+        memcpy(slots, c->survival.slots, sizeof(slots));
+        SurvivalStack *selected = &slots[held - c->survival.slots];
+        unsigned filled = state == S_LAVA ? I_LAVA_BUCKET : I_WATER_BUCKET;
+        decrease_stack(selected, 1);
+        if (!selected->count) *selected = (SurvivalStack){(uint16_t)filled, 1};
+        else if (!add_survival_item(slots, filled, 1)) return;
+        if (!store_world_edit(x, y, z, 0, true)) return;
+        memcpy(c->survival.slots, slots, sizeof(slots));
+        next = 0;
+        sound = state == S_LAVA ? "minecraft:item.bucket.fill_lava" : "minecraft:item.bucket.fill";
+    } else {
+        next = held->item == I_LAVA_BUCKET ? S_LAVA : S_WATER;
+        if (!fluid_replaceable(state) && !(fluid_state(state, next) && state != next)) {
+            survival_block_packet(c, x, y, z, state);
+            inventory(c);
+            return;
         }
-        if (survival_solid(block)) {
-            if (held->item == I_BUCKET || survival_block(last_x, last_y, last_z) != 0 ||
-                !store_world_edit(last_x, last_y, last_z, fluid, true)) return;
+        if (active_dimension == DIM_NETHER && next == S_WATER) {
             *held = (SurvivalStack){I_BUCKET, 1};
-            survival_block_packet(NULL, last_x, last_y, last_z, fluid);
-            play_sound(last_x, last_y, last_z, fluid == S_LAVA ? "minecraft:item.bucket.empty_lava" : "minecraft:item.bucket.empty", 4, 1, 1, now);
-            changed = true;
-            break;
+            c->survival.next_edit = now + 200;
+            play_sound(x + .5, y + .5, z + .5, "minecraft:block.fire.extinguish", 4, 1, 1, now);
+            survival_block_packet(c, x, y, z, state);
+            inventory(c);
+            equipment(NULL, c);
+            return;
         }
-        last_x = x; last_y = y; last_z = z;
+        if (!store_world_edit(x, y, z, next, true)) return;
+        *held = (SurvivalStack){I_BUCKET, 1};
+        sound = next == S_LAVA ? "minecraft:item.bucket.empty_lava" : "minecraft:item.bucket.empty";
     }
-    if (!changed) return;
     c->survival.next_edit = now + 200;
+    survival_block_packet(NULL, x, y, z, next);
+    play_sound(x + .5, y + .5, z + .5, sound, 4, 1, 1, now);
     inventory(c);
     equipment(NULL, c);
 }
 
-static void survival_use_held(Client *c, uint64_t now)
+static void survival_use_bucket(Client *c, SurvivalStack *held, float yaw, float pitch, uint64_t now)
 {
-    SurvivalStack *held = &c->survival.slots[36 + c->slot];
-    if (held->item == I_BUCKET || held->item == I_WATER_BUCKET || held->item == I_LAVA_BUCKET) {
-        survival_use_bucket(c, held, now);
+    if (c->pending_teleport || now < c->survival.next_edit) return;
+    double a = yaw / DEGREES_PER_RADIAN, b = pitch / DEGREES_PER_RADIAN;
+    double origin[3] = {c->x, c->y + survival_eye_height(c), c->z};
+    double direction[3] = {-sin(a) * cos(b), -sin(b), cos(a) * cos(b)};
+    int cell[3], previous[3], step[3];
+    double crossing[3], stride[3];
+    for (unsigned axis = 0; axis < 3; ++axis) {
+        cell[axis] = previous[axis] = (int)floor(origin[axis]);
+        step[axis] = direction[axis] < 0 ? -1 : 1;
+        stride[axis] = fabs(direction[axis]) < 1e-9 ? INFINITY : 1 / fabs(direction[axis]);
+        double relative = step[axis] > 0 ? cell[axis] + 1 - origin[axis] : origin[axis] - cell[axis];
+        crossing[axis] = isfinite(stride[axis]) ? relative * stride[axis] : INFINITY;
+    }
+    double from = 0;
+    for (;;) {
+        unsigned axis = crossing[0] < crossing[1] ? 0 : 1;
+        if (crossing[2] < crossing[axis]) axis = 2;
+        int x = cell[0], y = cell[1], z = cell[2];
+        if (!world_coordinates(x, y, z)) return;
+        unsigned block = survival_block(x, y, z);
+        if (held->item == I_BUCKET && (block == S_WATER || block == S_LAVA)) {
+            survival_bucket_at(c, held, x, y, z, now);
+            return;
+        }
+        if (survival_solid(block)) {
+            const BlockBounds shape = survival_block_bounds(block);
+            const double low[] = {shape.min_x, shape.min_y, shape.min_z};
+            const double high[] = {shape.max_x, shape.max_y, shape.max_z};
+            double enter = from, leave = fmin(5, crossing[axis]);
+            for (unsigned side = 0; side < 3; ++side) {
+                double start = cell[side] + low[side] - origin[side];
+                double end = cell[side] + high[side] - origin[side];
+                if (!isfinite(stride[side])) {
+                    if (start > 0 || end < 0) { enter = 1; leave = 0; break; }
+                } else {
+                    double near = start / direction[side], far = end / direction[side];
+                    enter = fmax(enter, fmin(near, far));
+                    leave = fmin(leave, fmax(near, far));
+                }
+            }
+            if (enter <= leave) {
+                if (held->item != I_BUCKET) survival_bucket_at(c, held, previous[0], previous[1], previous[2], now);
+                return;
+            }
+        }
+        if (crossing[axis] > 5) return;
+        memcpy(previous, cell, sizeof(previous));
+        cell[axis] += step[axis];
+        from = crossing[axis];
+        crossing[axis] += stride[axis];
+    }
+}
+
+static void survival_use_held(Client *c, unsigned hand, float yaw, float pitch, uint64_t now)
+{
+    SurvivalStack *held = &c->survival.slots[hand ? 45u : 36u + c->slot];
+    if (bucket_item(held->item)) {
+        survival_use_bucket(c, held, yaw, pitch, now);
         return;
     }
-    if (!survival_nutrition(held->item) || c->survival.food >= 20 || c->eating || c->pending_teleport) return;
+    if (hand || !survival_nutrition(held->item) || c->survival.food >= 20 || c->eating || c->pending_teleport) return;
     c->eating = true;
     c->survival.next_meal = now + 1600;
     active_item(c);
@@ -1856,6 +2044,20 @@ static void survival_edit(Client *c, uint32_t packet, uint32_t action, unsigned 
 {
     if (!survival_can_reach(c, x, y, z)) return;
     unsigned state = survival_block(x, y, z);
+    if (packet == SB_USE_ON && action <= 1 && face < 6) {
+        SurvivalStack *bucket = &c->survival.slots[action ? 45u : 36u + c->slot];
+        if (bucket_item(bucket->item)) {
+            if (bucket->item == I_BUCKET) {
+                if (state == S_WATER || state == S_LAVA) survival_bucket_at(c, bucket, x, y, z, now);
+                else survival_use_bucket(c, bucket, c->yaw, c->pitch, now);
+            } else if (state) {
+                int dx = x + block_face_normal[face][0], dy = y + block_face_normal[face][1];
+                int dz = z + block_face_normal[face][2];
+                survival_bucket_at(c, bucket, dx, dy, dz, now);
+            }
+            return;
+        }
+    }
     SurvivalStack *held = &c->survival.slots[36 + c->slot];
     if (packet == SB_USE_ON && action == 0 && face < 6 && state) {
         if (held->item == I_FLINT_STEEL && state == S_OBSIDIAN) {
@@ -1864,10 +2066,6 @@ static void survival_edit(Client *c, uint32_t packet, uint32_t action, unsigned 
         }
         if (held->item == I_EYE && state >= S_END_FRAME && state <= S_END_FRAME + 7) {
             activate_end_frame(c, x, y, z, held, now);
-            return;
-        }
-        if (held->item == I_BUCKET || held->item == I_WATER_BUCKET || held->item == I_LAVA_BUCKET) {
-            survival_use_bucket(c, held, now);
             return;
         }
         if (oak_door_state(state) && !c->sneaking) {
@@ -1926,8 +2124,7 @@ static void survival_edit(Client *c, uint32_t packet, uint32_t action, unsigned 
             open_craft_table(c, x, y, z);
             return;
         }
-        static const int normals[6][3] = {{0,-1,0},{0,1,0},{0,0,-1},{0,0,1},{-1,0,0},{1,0,0}};
-        x += normals[face][0]; y += normals[face][1]; z += normals[face][2];
+        x += block_face_normal[face][0]; y += block_face_normal[face][1]; z += block_face_normal[face][2];
         if (!world_coordinates(x, y, z)) return;
         state = survival_block(x, y, z);
         if (held->item == I_OAK_DOOR) {

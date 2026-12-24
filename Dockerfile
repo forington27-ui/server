@@ -3,7 +3,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY server.c survival.h survival_game.h survival_lighting.h survival_stream.h survival_iron.h survival_fluids.h survival_trade.h survival_dimensions.h survival_portals.h dashboard_control.h ./
+COPY server.c registry_data.h survival.h survival_game.h survival_lighting.h survival_stream.h survival_iron.h survival_fluids.h survival_trade.h survival_dimensions.h survival_portals.h dashboard_control.h ./
 RUN cc -std=c11 -O2 -Wall -Wextra -Wpedantic -pthread server.c -lm -o pvp-server
 
 FROM debian:bookworm-slim

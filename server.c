@@ -117,7 +117,7 @@ typedef struct {
     enum State state;
     unsigned dimension;
     bool closed, drain, grounded, falling, sprinting, moved, status_sent;
-    bool using_shield, sneaking, armored, eating, totem;
+    bool using_shield, sneaking, swimming, armored, eating, totem;
     bool ping_sampled, web_operator;
     uint8_t input[INPUT_LIMIT], *output, uuid[16];
     size_t input_len, output_start, output_end, output_capacity;
@@ -145,7 +145,7 @@ typedef struct {
         uint64_t portal_started, portal_until;
         double return_x, return_y, return_z;
         bool has_return;
-        unsigned dig_state, food, exertion;
+        unsigned dig_state, food, exertion, air_used;
         unsigned chunk_pending, chunk_batches;
         uint8_t chunk_state[CHUNK_WINDOW_CELLS];
         uint64_t drag_slots;
@@ -655,76 +655,49 @@ static void flag_violation(Client *c, const char *reason, unsigned weight, uint6
         anticheat_disconnect(c, "Disconnected by arena anti-cheat for repeated invalid actions.", now);
 }
 
-/* Configuration references the built-in core pack by name. The client
- * already has the registry values. Registry order determines network IDs. */
-static void registry(Client *c, const char *key, const char *const *entries, size_t count)
+#include "registry_data.h"
+
+static void registry(Client *c, const RegistryDefinition *definition, bool has_core)
 {
     Packet p = {.data = {0x07}, .len = 1};
-    string(&p, key);
-    var(&p, (uint32_t)count);
-    for (size_t i = 0; i < count; ++i) {
-        char id[96];
-        snprintf(id, sizeof(id), "minecraft:%s", entries[i]);
-        string(&p, id);
-        u8(&p, 0);
+    string(&p, definition->key);
+    var(&p, (uint32_t)definition->count);
+    for (size_t i = 0; i < definition->count; ++i) {
+        const RegistryEntry *entry = &definition->entries[i];
+        string(&p, entry->key);
+        u8(&p, !has_core);
+        if (!has_core) bytes(&p, entry->nbt, entry->nbt_size);
     }
     send_packet(c, &p);
 }
 
-static const char *const damage_types[] = {
-    "arrow", "bad_respawn_point", "cactus", "campfire", "cramming",
-    "dragon_breath", "drown", "dry_out", "ender_pearl", "explosion", "fall",
-    "falling_anvil", "falling_block", "falling_stalactite", "fireball",
-    "fireworks", "fly_into_wall", "freeze", "generic", "generic_kill",
-    "hot_floor", "in_fire", "in_wall", "indirect_magic", "lava", "lightning_bolt",
-    "mace_smash", "magic", "mob_attack", "mob_attack_no_aggro", "mob_projectile",
-    "on_fire", "out_of_world", "outside_border", "player_attack",
-    "player_explosion", "sonic_boom", "spit", "stalagmite", "starve", "sting",
-    "sweet_berry_bush", "thorns", "thrown", "trident", "unattributed_fireball",
-    "wind_charge", "wither", "wither_skull"
-};
-
-static void configure(Client *c)
+static void configure(Client *c, bool has_core)
 {
-    static const struct { const char *key, *entry; } defaults[] = {
-        {"minecraft:worldgen/biome", "plains"}, {"minecraft:chat_type", "chat"},
-        {"minecraft:dimension_type", "overworld"}, {"minecraft:wolf_variant", "pale"},
-        {"minecraft:wolf_sound_variant", "classic"}, {"minecraft:pig_variant", "temperate"},
-        {"minecraft:frog_variant", "temperate"}, {"minecraft:cat_variant", "tabby"},
-        {"minecraft:cow_variant", "temperate"}, {"minecraft:chicken_variant", "temperate"},
-        {"minecraft:painting_variant", "kebab"}
-    };
     Packet p = {.data = {0x0c}, .len = 1};
     var(&p, 1);
     string(&p, "minecraft:vanilla");
     send_packet(c, &p);
-    for (size_t i = 0; i < ARRAY_COUNT(defaults); ++i) {
-        if (survival_mode && !strcmp(defaults[i].key, "minecraft:worldgen/biome")) {
-            static const char *const biomes[] = {
-                "plains", "forest", "desert", "taiga", "meadow", "snowy_slopes", "jagged_peaks", "ocean",
-                "nether_wastes", "the_end"
-            };
-            registry(c, defaults[i].key, biomes, ARRAY_COUNT(biomes));
-        } else if (survival_mode && !strcmp(defaults[i].key, "minecraft:dimension_type")) {
-            static const char *const dimensions[] = {"overworld", "the_nether", "the_end"};
-            registry(c, defaults[i].key, dimensions, ARRAY_COUNT(dimensions));
-        } else registry(c, defaults[i].key, &defaults[i].entry, 1);
-    }
-    registry(c, "minecraft:damage_type", damage_types, ARRAY_COUNT(damage_types));
+    for (size_t i = 0; i < ARRAY_COUNT(registry_definitions); ++i)
+        registry(c, &registry_definitions[i], has_core);
     empty_packet(c, 0x03);
     c->state = CONFIG_ACK;
 }
 
 static void known_packs(Client *c, Reader *r)
 {
-    char ns[32], pack[32], version[32];
-    if (read_var(r) != 1 || !read_string(r, ns, sizeof(ns)) ||
-        !read_string(r, pack, sizeof(pack)) || !read_string(r, version, sizeof(version)) ||
-        !done(r) || strcmp(ns, "minecraft") || strcmp(pack, "core") || strcmp(version, VERSION)) {
-        disconnect_client(c, "Minecraft Java " VERSION " with the vanilla core pack is required.");
+    uint32_t count = read_var(r);
+    if (count == 0 && done(r)) {
+        configure(c, false);
         return;
     }
-    configure(c);
+    char ns[32], pack[32], version[32];
+    if (count == 1 && read_string(r, ns, sizeof(ns)) &&
+        read_string(r, pack, sizeof(pack)) && read_string(r, version, sizeof(version)) &&
+        done(r) && !strcmp(ns, "minecraft") && !strcmp(pack, "core") && !strcmp(version, VERSION)) {
+        configure(c, true);
+        return;
+    }
+    disconnect_client(c, "Invalid response to the known packs request.");
 }
 
 static unsigned arena_block(int x, int y, int z)
@@ -1387,10 +1360,10 @@ static void pose_packet(const Client *c, Client *viewer)
     var(&p, c->id);
     u8(&p, 0); /* Entity flags. */
     var(&p, 0);
-    u8(&p, (uint8_t)((c->sneaking ? 2 : 0) | (c->sprinting ? 8 : 0)));
+    u8(&p, (uint8_t)((c->sneaking ? 2 : 0) | (c->sprinting ? 8 : 0) | (c->swimming ? 16 : 0)));
     u8(&p, 6);
     var(&p, 20); /* Pose serializer. */
-    var(&p, c->sneaking ? 5 : 0);
+    var(&p, c->swimming ? 3 : c->sneaking ? 5 : 0);
     u8(&p, 255);
     if (viewer) send_packet(viewer, &p);
     else broadcast(&p, c);
@@ -1670,6 +1643,8 @@ static void combat_sound(const Client *c, const char *name, uint64_t now)
     play_sound(c->x, c->y, c->z, name, SOUND_PLAYER, 1, 1, now);
 }
 
+static Velocity take_knockback(Velocity velocity, bool grounded, double strength, double dx, double dz);
+static void write_velocity(Packet *p, Velocity velocity);
 static void send_velocity(Client *c, Velocity velocity, uint64_t now);
 static void locate_survival_structure(Client *c, unsigned kind)
 {
@@ -3029,10 +3004,10 @@ static void handle_play(Client *c, uint32_t id, Reader *r, uint64_t now)
     case SB_USE_ITEM: {
         uint32_t hand = read_var(r);
         uint32_t sequence = read_var(r);
-        read_be(r, 8); /* Yaw and pitch. */
-        if (!done(r) || hand > 1) break;
+        float yaw = read_float(r), pitch = read_float(r);
+        if (!done(r) || hand > 1 || !isfinite(yaw) || !isfinite(pitch) || fabsf(pitch) > 90.01f) break;
         if (survival_mode) {
-            if (hand == 0) survival_use_held(c, now);
+            survival_use_held(c, hand, yaw, pitch, now);
         } else if (hand == 1) shield_use(c, true, now);
         else eat_apple(c, true, now);
         Packet p = {.data = {CB_BLOCK_ACK}, .len = 1};
@@ -3471,8 +3446,8 @@ static int run_server(int listener)
             for (int x = -VIEW_DISTANCE; x <= VIEW_DISTANCE; ++x)
                 chunk_packet(&chunks[chunk++], x, z);
     }
-    for (size_t i = 0; i < ARRAY_COUNT(damage_types); ++i)
-        if (!strcmp(damage_types[i], "player_attack")) damage_player_attack = (uint32_t)i;
+    for (size_t i = 0; i < ARRAY_COUNT(registry_damage_type); ++i)
+        if (!strcmp(registry_damage_type[i].key, "minecraft:player_attack")) damage_player_attack = (uint32_t)i;
 
     uint64_t next_tick = milliseconds();
     start_performance(next_tick);

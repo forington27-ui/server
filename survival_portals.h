@@ -39,6 +39,7 @@ static void survival_change_dimension(Client *c, unsigned target, bool portal, u
     c->survival.chunks_sent = false;
     c->survival.chunk_batches = 0;
     c->survival.digging = false;
+    c->swimming = false;
     c->eating = false;
     c->survival.sleep_until = 0;
     c->survival.portal_started = 0;
@@ -63,6 +64,7 @@ static void survival_change_dimension(Client *c, unsigned target, bool portal, u
                     survival_solid(survival_block(x,64,z))) { c->x=x+.5; c->z=z+.5; }
     }
     c->survival.fall_top = c->y;
+    if (c->survival.air_used) { c->survival.air_used = 0; sync_survival_air(c); }
     c->grounded = true;
     p.len = 0;
     u8(&p, CB_RESPAWN);

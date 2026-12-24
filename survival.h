@@ -50,6 +50,7 @@ static FILE *world_journal;
 static const char *world_path = "survival-world.txt";
 static uint32_t world_seed = UINT32_C(817209);
 static unsigned world_generator = 2;
+static unsigned spawn_mountain_direction;
 static uint64_t world_started_at;
 static uint64_t world_day_offset;
 static WorldEdit *world_edits;
@@ -88,10 +89,10 @@ static double terrain_noise(int x, int z, int spacing, int layer)
     return blend(a, b, v) / UINT32_MAX;
 }
 
-static int raw_surface_height(int x, int z);
+static int base_surface_height(int x, int z);
 #include "survival_dimensions.h"
 
-static int raw_surface_height(int x, int z)
+static int base_surface_height(int x, int z)
 {
     double hills = terrain_noise(x, z, 96, 1);
     double detail = terrain_noise(x, z, 28, 2);
@@ -109,6 +110,48 @@ static int raw_surface_height(int x, int z)
     double outside_spawn = fmin(1, hypot(x, z) / 112.0);
     height = blend(73 + 4 * hills, height, outside_spawn * outside_spawn);
     return (int)fmin(302, height);
+}
+
+static double spawn_mountain_profile(int x, int z, unsigned direction)
+{
+    int forward = direction == 0 ? x : direction == 1 ? z : direction == 2 ? -x : -z;
+    int across = direction == 0 ? z : direction == 1 ? -x : direction == 2 ? -z : x;
+    if (forward < 39 || forward > 253 || across < -106 || across > 145) return 0;
+    static const int peaks[][4] = {{108,-19,64,68}, {149,47,79,81}, {179,-45,68,57}};
+    double ridge = 0;
+    for (size_t i = 0; i < sizeof(peaks) / sizeof(*peaks); ++i) {
+        double u = (double)(forward - peaks[i][0]) / peaks[i][2];
+        double v = (double)(across - peaks[i][1]) / peaks[i][3];
+        double cone = fmax(0, 1 - u*u - v*v);
+        double height = (i == 1 ? 177 : i == 0 ? 198 : 158) * cone * cone;
+        ridge = fmax(ridge, height);
+    }
+    return ridge;
+}
+
+static int raw_surface_height(int x, int z)
+{
+    int base = base_surface_height(x, z);
+    double ridge = spawn_mountain_profile(x, z, spawn_mountain_direction);
+    if (ridge <= 1) return base;
+    double rock = (terrain_noise(x, z, 27, 388) - .5) * 26 + (terrain_noise(x, z, 8, 389) - .5) * 15;
+    return (int)fmin(307, base + ridge * (1 + (rock + fmax(0, 76 - base)) / 198));
+}
+
+/* Select the direction with fewest existing edits near the new range. */
+static bool save_spawn_mountains(void)
+{
+    unsigned edits_in_range[4] = {0};
+    for (size_t i = 0; i < world_edit_capacity; ++i) {
+        const WorldEdit *edit = &world_edits[i];
+        if (!edit->used || edit->dimension != DIM_OVERWORLD) continue;
+        for (unsigned direction = 0; direction < 4; ++direction)
+            if (spawn_mountain_profile(edit->x, edit->z, direction) > 1) ++edits_in_range[direction];
+    }
+    spawn_mountain_direction = 0;
+    for (unsigned i = 1; i < 4; ++i)
+        if (edits_in_range[i] < edits_in_range[spawn_mountain_direction]) spawn_mountain_direction = i;
+    return fprintf(world_journal, "M %u\n", spawn_mountain_direction) > 0 && fflush(world_journal) == 0;
 }
 
 typedef struct { int x, z, elevation; bool exists; } Cabin;
@@ -143,12 +186,12 @@ static int surface_height(int x, int z)
 static unsigned biome_at_height(int x, int z, int surface)
 {
     double climate = terrain_noise(x, z, 128, 29);
-    if (world_generator == 1)
-        return climate > 0.77 ? BIOME_DESERT : climate < 0.48 ? BIOME_FOREST : BIOME_PLAINS;
-    if (surface < 57) return BIOME_OCEAN;
     if (surface >= 196) return BIOME_PEAKS;
     if (surface >= 146) return BIOME_SLOPES;
     if (surface >= 111) return BIOME_MEADOW;
+    if (world_generator == 1)
+        return climate > 0.77 ? BIOME_DESERT : climate < 0.48 ? BIOME_FOREST : BIOME_PLAINS;
+    if (surface < 57) return BIOME_OCEAN;
     double moisture = terrain_noise(x, z, 218, 104);
     if (climate > 0.71 && moisture < 0.55) return BIOME_DESERT;
     if (climate < 0.31) return BIOME_TAIGA;
@@ -178,9 +221,9 @@ static unsigned generated_block(int x, int y, int z, int surface)
     unsigned vault_state;
     if (end_vault_block(x, y, z, &vault_state)) return vault_state;
     if (y <= WORLD_MIN_Y) return S_BEDROCK;
-    if (world_generator == 1 && y == surface)
+    if (world_generator == 1 && surface < 146 && y == surface)
         return surface <= 62 || biome_at_height(x, z, surface) == BIOME_DESERT ? S_SAND : S_GRASS;
-    if (world_generator >= 2 && y <= surface && y >= surface - 3) {
+    if ((world_generator >= 2 || surface >= 146) && y <= surface && y >= surface - 3) {
         unsigned biome = biome_at_height(x, z, surface);
         if (biome == BIOME_PEAKS || biome == BIOME_SLOPES) {
             double cover = terrain_noise(x, z, 18, 109);
@@ -197,7 +240,7 @@ static unsigned generated_block(int x, int y, int z, int surface)
         if (y > -49 && y < surface - 6) {
             double tunnel = terrain_noise(x, z, 26, 700 + floor_div(y, 9));
             int band = (y + 63) % 9;
-            if ((band >= 2 && band <= 5) && tunnel > 0.81) return 0;
+            if (band >= 2 && band <= 5 && tunnel > 0.81) return y < -39 ? S_LAVA : 0;
         }
         return generated_ore(x, y, z);
     }
@@ -454,17 +497,25 @@ static bool open_survival_world(void)
         world_generator = 2;
         world_seed = UINT32_C(817209);
         return !ferror(world_journal) &&
-            fprintf(world_journal, "CSURVIVAL2 %u\n", world_seed) > 0 && !fflush(world_journal);
+            fprintf(world_journal, "CSURVIVAL2 %u\n", world_seed) > 0 && save_spawn_mountains();
     }
     char extra;
     if (!strchr(line, '\n') ||
         sscanf(line, "CSURVIVAL%u %u %c", &world_generator, &world_seed, &extra) != 2 ||
         (world_generator != 1 && world_generator != 2)) return false;
     off_t previous = ftello(world_journal);
+    bool mountain_record = false;
     while (fgets(line, sizeof(line), world_journal)) {
         if (!strchr(line, '\n')) {
             if (!feof(world_journal) || previous < 0 || ftruncate(fd, previous) != 0) return false;
             break;
+        }
+        if (line[0] == 'M') {
+            if (mountain_record || sscanf(line, "M %u %c", &spawn_mountain_direction, &extra) != 1 ||
+                spawn_mountain_direction >= 4) return false;
+            mountain_record = true;
+            previous = ftello(world_journal);
+            continue;
         }
         WorldEdit edits[12] = {0};
         unsigned dimension = DIM_OVERWORLD;
@@ -504,7 +555,8 @@ static bool open_survival_world(void)
         if (!applied) return false;
         previous = ftello(world_journal);
     }
-    return !ferror(world_journal) && fseeko(world_journal, 0, SEEK_END) == 0;
+    return !ferror(world_journal) && fseeko(world_journal, 0, SEEK_END) == 0 &&
+           (mountain_record || save_spawn_mountains());
 }
 
 static unsigned stack_limit(unsigned item)

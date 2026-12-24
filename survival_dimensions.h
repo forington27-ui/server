@@ -45,7 +45,7 @@ static bool end_vault_column(int x, int z)
     return abs(x - END_VAULT_X) <= 4 && abs(z - END_VAULT_Z) <= 4;
 }
 
-static int end_vault_floor(void) { return raw_surface_height(END_VAULT_X, END_VAULT_Z) - 27; }
+static int end_vault_floor(void) { return base_surface_height(END_VAULT_X, END_VAULT_Z) - 27; }
 
 static bool end_vault_block(int x, int y, int z, unsigned *state)
 {
